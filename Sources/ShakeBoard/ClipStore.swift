@@ -49,7 +49,11 @@ struct Clip: Codable, Identifiable, Equatable {
     var derivedFrom: UUID? = nil
 
     var imageRep: StoredRep? { reps.first { $0.type == ClipTypes.png } }
-    var itemCount: Int { (reps.map(\.item).max() ?? -1) + 1 }
+    var itemCount: Int {
+        guard let lastItem = reps.map(\.item).max() else { return 0 }
+        let (count, overflow) = lastItem.addingReportingOverflow(1)
+        return overflow ? Int.max : max(0, count)
+    }
 }
 
 // MARK: - Normalization (pure; runs off main)
@@ -244,6 +248,7 @@ final class ClipStore: ObservableObject {
     @Published private(set) var isDegraded = false
     // History needs attention (a failed Clear History or a load that could not be safely verified).
     @Published private(set) var clearFailed = false
+    private(set) var quarantinedOnLastLoad: String?
 
     let dir: URL
     private let baseDir: URL
@@ -260,6 +265,7 @@ final class ClipStore: ObservableObject {
     var maxBytes = 500 * 1024 * 1024
     // Clip ids the paste stack still needs -- never evicted while referenced.
     var pinned: () -> Set<UUID> = { [] }
+    var retentionHeld: () -> Bool = { false }
     // Called just before clips can leave the index (retention, Clear History, delete), while every clip is still
     // in `clips` -- the AI bridge uses it to copy "hidden from AI" down to descendants before an ancestor goes.
     var willDrop: () -> Void = {}
@@ -268,6 +274,14 @@ final class ClipStore: ObservableObject {
 
     private struct IndexFile: Codable { var version: Int; var clips: [Clip] }
     private static let currentVersion = 1
+    static let maxItemIndex = 999
+    private static let maxStoredBytes = 1 << 40
+
+    private enum ValidatedIndex {
+        case valid(IndexFile)
+        case unreadableOrFuture
+        case invalidRecords
+    }
 
     init(baseDir: URL = PerchPaths.base, clock: @escaping () -> Date = Date.init,
          fileOperations: FileOperations = .live) {
@@ -283,6 +297,7 @@ final class ClipStore: ObservableObject {
 
     // MARK: load + reconcile
     func load() {
+        quarantinedOnLastLoad = nil
         prepareDir()
         isDegraded = false
         clearFailed = false
@@ -311,14 +326,18 @@ final class ClipStore: ObservableObject {
                 NSLog("ShakeBoard: clips.json could not be read -- history paused without changing it")
                 return
             }
-            let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-            if let file = try? dec.decode(IndexFile.self, from: data), file.version <= Self.currentVersion {
+            switch validatedIndex(from: data) {
+            case .valid(let file):
                 loaded = file.clips
-            } else {
+            case .unreadableOrFuture:
                 // Unreadable or future index: set the WHOLE Clips dir aside (index + payloads together) and
                 // start empty. Never reconcile against an index we couldn't read -- that would delete every
                 // payload as an "orphan".
                 if !quarantineAll("unreadable or future-version clips.json") { isDegraded = true }
+                clips = []
+                return
+            case .invalidRecords:
+                if !quarantineAll("invalid clips.json records") { isDegraded = true }
                 clips = []
                 return
             }
@@ -387,6 +406,7 @@ final class ClipStore: ObservableObject {
             return false
         }
         prepareDir()
+        quarantinedOnLastLoad = dest.lastPathComponent
         NSLog("ShakeBoard: Clips quarantined (\(reason)) -> \(dest.lastPathComponent)")
         return true
     }
@@ -407,6 +427,26 @@ final class ClipStore: ObservableObject {
 
     private func itemExists(at url: URL) -> Bool {
         (try? fm.attributesOfItem(atPath: url.path)) != nil
+    }
+
+    private func validatedIndex(from data: Data) -> ValidatedIndex {
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        guard let file = try? dec.decode(IndexFile.self, from: data),
+              file.version <= Self.currentVersion else { return .unreadableOrFuture }
+        var ids = Set<UUID>()
+        for clip in file.clips {
+            guard ids.insert(clip.id).inserted,
+                  (0...Self.maxStoredBytes).contains(clip.totalBytes) else { return .invalidRecords }
+            for rep in clip.reps {
+                let name = rep.file as NSString
+                guard (0...Self.maxItemIndex).contains(rep.item),
+                      (0...Self.maxStoredBytes).contains(rep.bytes),
+                      !rep.file.isEmpty, rep.file != ".", rep.file != "..",
+                      !rep.file.contains("/"), !rep.file.contains("\0"),
+                      name.lastPathComponent == rep.file, !name.isAbsolutePath else { return .invalidRecords }
+            }
+        }
+        return .valid(file)
     }
 
     private func recoverPendingClear() {
@@ -431,12 +471,11 @@ final class ClipStore: ObservableObject {
             NSLog("ShakeBoard: pending Clear History could not read its old index -- history paused for retry")
             return
         }
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        guard let file = try? dec.decode(IndexFile.self, from: data), file.version <= Self.currentVersion else {
+        guard case .valid(let file) = validatedIndex(from: data) else {
             clearBlockedByUnavailableIndex = true
             isDegraded = true
             clearFailed = true
-            NSLog("ShakeBoard: pending Clear History could not decode its old index -- history paused for retry")
+            NSLog("ShakeBoard: pending Clear History could not validate its old index -- history paused for retry")
             return
         }
         // The valid old index is authoritative here. Keep the full view until clearAll() calls willDrop(),
@@ -497,6 +536,17 @@ final class ClipStore: ObservableObject {
                                     let d = self.payloadDir(id)
                                     self.io.async { try? FileManager.default.removeItem(at: d) }
                                     completion(nil, false); return
+                                }
+                                if derivedFrom == nil,
+                                   let idx = self.clips.firstIndex(where: { $0.contentHash == norm.hash }) {
+                                    var existing = self.clips.remove(at: idx)
+                                    existing.lastUsedAt = cap.capturedAt
+                                    self.clips.insert(existing, at: 0)
+                                    self.saveIndex()
+                                    let d = self.payloadDir(id)
+                                    self.io.async { try? FileManager.default.removeItem(at: d) }
+                                    completion(existing, false)
+                                    return
                                 }
                                 let clip = Clip(id: id, kind: norm.kind, createdAt: cap.capturedAt,
                                                 lastUsedAt: cap.capturedAt, sourceBundleID: cap.sourceBundleID,
@@ -572,6 +622,8 @@ final class ClipStore: ObservableObject {
     // which load() reconciles, never a dangling index entry).
     @discardableResult
     private func evict(protecting extra: Set<UUID> = []) -> Bool {
+        // Automatic retention must not run while history is degraded or recovery is held.
+        guard !isDegraded, !retentionHeld() else { return false }
         willDrop()
         let now = clock()
         let keep = pinned().union(extra)
@@ -601,7 +653,10 @@ final class ClipStore: ObservableObject {
 
     // Rebuild the ordered pasteboard items for a clip from its sidecars.
     func payload(for clip: Clip) -> [[RawRep]]? {
-        var items: [[RawRep]] = Array(repeating: [], count: clip.itemCount)
+        let itemCount = clip.itemCount
+        guard (0...(Self.maxItemIndex + 1)).contains(itemCount),
+              clip.reps.allSatisfy({ (0..<itemCount).contains($0.item) }) else { return nil }
+        var items: [[RawRep]] = Array(repeating: [], count: itemCount)
         for r in clip.reps {
             guard let d = try? Data(contentsOf: payloadDir(clip.id).appendingPathComponent(r.file)) else { return nil }
             items[r.item].append(RawRep(type: r.type, data: d))

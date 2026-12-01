@@ -150,7 +150,8 @@ final class StripState: ObservableObject {
                                             ocr: { [unowned self] in self.ocr?.searchText(for: $0) })
         }
         return StripSections.build(clips: store.clips, pins: pins.ids, files: shelf.items, query: query, filter: filter,
-                                   hideImageClips: hideImageClips(), kind: { [unowned self] in self.kind(of: $0) },
+                                   hideImageClips: hideImageClips() && !shelf.isReadOnly,
+                                   kind: { [unowned self] in self.kind(of: $0) },
                                    text: { [unowned self] in self.heads[$0.id]?.text },
                                    ocr: { [unowned self] in self.ocr?.searchText(for: $0) },
                                    fileOCR: { [unowned self] in self.ocr?.searchText(for: $0) },

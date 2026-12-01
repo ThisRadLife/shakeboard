@@ -7,6 +7,10 @@
 import XCTest
 @testable import ShakeBoard
 
+private final class CategoryScrollOrderTextRecognizer: TextRecognizer, @unchecked Sendable {
+    func recognize(imageAt url: URL) throws -> String { "" }
+}
+
 @MainActor
 final class CategoryScrollOrderTests: XCTestCase {
     private var tmp: URL!
@@ -426,8 +430,20 @@ final class CategoryScrollOrderTests: XCTestCase {
 
         let model = ShelfModel(baseDir: tmp)
         model.load()
-        XCTAssertEqual(model.items.count, original.items.count)
+        XCTAssertEqual(model.items.count, 2)
         XCTAssertEqual(Set(model.items.map(\.id)).count, 2)
+        XCTAssertEqual(model.items.map { $0.url.lastPathComponent }, ["first.txt", "third.txt"])
+
+        let suite = "ShakeBoardCategoryOrder-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ClipStore(baseDir: tmp)
+        store.load()
+        let ocr = OCRService(baseDir: tmp, store: store, shelf: model,
+                             recognizer: CategoryScrollOrderTextRecognizer(), defaults: defaults)
+        ocr.syncShelf(model.items)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 
         let visibleURLs = model.dragURLs(ordered: model.items)
         let storageURLs = model.dragURLs()

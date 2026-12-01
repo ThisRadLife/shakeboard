@@ -111,6 +111,10 @@ Content currently moves between the targets through a custom URL scheme, **not**
    an `LSUIElement` agent gets URLs this way).
 4. ShakeBoard **validates** the dir, copies the regular files onto the shelf, then deletes the handoff.
 
+Share-extension handoffs and file-promise drops both go through `HandoffIngest.copyAndShelve`: copy into `Shelf/`,
+remove each source only after its own copy, then perform one non-transactional add. On a read-only shelf those copies
+remain in `Shelf/` and this session's shelf, but are not listed after restart because `shelf.json` is never overwritten.
+
 **Security matters here.** `shakeboard://` is world-invocable — any app or web link can call it, so `dir`
 is untrusted. `validatedHandoffDir` accepts **only** a `ShakeBoardHandoff-<uuid>` folder sitting directly
 inside the extension's sandbox container (`~/Library/Containers/com.thisradlife.shakeboard.share/Data/tmp`),
@@ -130,6 +134,18 @@ these checks** when touching the handoff code — they were hardened in an adver
 - `~/Library/Application Support/ShakeBoard/Shelf/` — **copies** ShakeBoard owns, made when ingesting shared
   content (which has no stable "original" to bookmark). Finder drag-ins are bookmarked, not copied;
   shared items are copied. **Copy-only always — originals never move.**
+
+`shelf.json`, `stacks.json`, and `pinboards.json` may be symlinks: reads follow them, while atomic saves replace the
+link and never write through to its target.
+
+Only a path that does not exist is a first run. Any error from reading an existing `shelf.json`, even "no such file",
+leaves it untouched and makes the shelf read-only for that launch with a Settings alert; the path is never written.
+Corrupt or future-version files move to `shelf.json.corrupt`, then `-2`, `-3`, and so on without overwriting an earlier
+recovery file. A move failure also leaves the shelf read-only and the original untouched.
+
+`Clips/clips.json` is validated on load for unique ids, bounded item indexes, plain payload filenames and sane byte
+counts; any invalid record quarantines the whole `Clips/` folder like an undecodable index, with no per-record salvage.
+Duplicate shelf ids are dropped keeping the first, and concurrent identical copies dedupe again when they commit.
 
 ### Migration from Perch
 
@@ -156,6 +172,10 @@ links; unit tests and `SHAKEBOARD_DATA_DIR` / `PERCH_DATA_DIR` dev runs skip mig
 registered. A cold-launch handoff URL is delivered between will- and didFinishLaunching; ingesting
 into an unloaded model would `save()` over `shelf.json` with only the new item and **wipe the
 existing shelf**. Keep the load before the handler registration.
+
+`startClipboard()` delegates storage ordering to `StorageLaunch.run`: load the recovery hold, pinboards and paste
+stacks before `clipStore.load()`, because clip retention runs during that load and must already know every protected
+reference. Only a verified, unheld clip load may prune stale board or stack references.
 
 ### Drag-in accepts file promises, not just URLs
 
@@ -195,8 +215,10 @@ drag-pasteboard sniff was tried and proven unreliable on macOS 27 — drag-in go
 
 ### Paste stacks (`PasteStack.swift`, `Stacks.swift`)
 
-- Several named stacks in `stacks.json` (active + archived, 0600, unreadable file set aside, never overwritten). Each
-  stack is Idle, **Collecting** (captures append; the clipboard is untouched, so Cmd-V is normal) or **Ready** (ShakeBoard
+- Several named stacks in `stacks.json` (active + archived, 0600). Only a path that does not exist is a first run. Any
+  error from reading a path seen to exist, even "no such file", leaves it untouched and read-only; the path is never
+  written. Corrupt/future files move to collision-safe `stacks.json.unreadable-<timestamp>` and enter the recovery hold.
+  Each stack is Idle, **Collecting** (captures append; the clipboard is untouched, so Cmd-V is normal) or **Ready** (ShakeBoard
   writes the next item; the global Cmd-V keyUp advances). At most one of each, on different stacks: arming a stack
   ends collecting on it, collecting into the Ready stack disarms it. Neither state is persisted -- every launch is Idle.
 - Ready keeps the single stack's safety rules: act only while the clipboard's changeCount is ShakeBoard's own write (else
@@ -236,9 +258,10 @@ All Copy/Paste Text actions create normal derived text clips and use the existin
 ### Pinboards (`Pinboards.swift`)
 
 - `PinboardStore` owns ordered named/color boards in `pinboards.json` (versioned, atomic, 0600). Every mutation is
-  transactional: a failed write restores the prior in-memory value and sets `lastSaveFailed`. An unreadable/future
-  file is moved to `pinboards.json.unreadable-<timestamp>` before ShakeBoard starts over; if it cannot be moved, the store
-  is read-only and the damaged file is never overwritten.
+  transactional: a failed write restores the prior in-memory value and sets `lastSaveFailed`. Invalid/future data is
+  moved to collision-safe `pinboards.json.unreadable-<timestamp>` before ShakeBoard starts over. Only a path that does
+  not exist is a first run. Any error from reading a path seen to exist, even "no such file", makes the store read-only;
+  the path is never moved, migrated or written. Both outcomes protect clips through the recovery hold.
 - On the first load without `pinboards.json`, the old ordered `clip-pins.json` ids migrate into a yellow board named
   Pinned. The old file stays untouched. `isDefaultPinned` is persisted identity, not a name/position convention, so
   that board can be renamed, recolored and moved but not deleted. `ClipPins` remains as a compatibility facade for
@@ -252,6 +275,20 @@ All Copy/Paste Text actions create normal derived text clips and use the existin
   Option-1 through Option-9 adds the selected copy to that board; bare and Command digits keep their paste behavior.
 - MCP records include `boards: [name]` only after the clip has passed the existing hidden-app/hidden-clip ancestry
   gate. Board names are redacted at serve time like other returned strings; hidden clips reveal no membership.
+
+### Recovery hold
+
+One owner-only `recovery-hold.json` in the data-folder root records successful Clips quarantines, pinboard/stack
+set-asides, and unreadable pinboard/stack files. It is written as mode 0600 without following symlinks. While held,
+retention never evicts and boards/stacks are never pruned on this or later launches. Automatic retention also never
+runs while history is degraded. User Delete and Clear History still work. Whenever a hold is active or pinboards/stacks
+are read-only, the Clear History confirmation warns that copies pinned or stacked only in the set-aside or unreadable
+file cannot be identified and will be deleted. Set-aside history folders (`Clips-quarantine-*`) are deleted too, while
+the set-aside `pinboards.json` / `stacks.json` files stay.
+"Resume Normal Retention..." confirms before clearing the hold, keeps every set-aside file, acknowledges a successful
+pinboards set-aside so the same launch can prune board references, then applies retention and prunes stale board/stack
+references. If an unreadable pinboards/stacks file still holds the launch, retention stays paused until the next launch.
+If the hold cannot be written, that launch fails closed in memory.
 
 ### Smooth wheel + shake-to-close (`SmoothScroll.swift`)
 
@@ -280,15 +317,16 @@ All Copy/Paste Text actions create normal derived text clips and use the existin
   A missing `ignoredApps` defaults to Apple Passwords (`com.apple.Passwords`); the one-time
   `ignoredAppsPasswordsSeeded` migration adds it to an existing list without re-adding it after a user removes it.
   `AppDelegate.applyPrefs()` pushes changes into the monitor, store retention and shake.
-- `SettingsAlerts` turns every failure that used to be a status-menu line (Accessibility off, shelf / history /
-  pins save failures, Clear History failure, degraded history, add failures, hotkey failures, login-item errors)
-  into a row in its section; any failure lights the orange dot on the strip's gear (`StripState.gearAlert`),
-  refreshed by a cheap 2 s tick. A user-chosen pause is shown but isn't a warning.
+- `SettingsAlerts` turns every failure that used to be a status-menu line plus recovery holds and unreadable,
+  set-aside or read-only shelf/pinboards/stacks files into a row in its section. Every failure lights the orange dot
+  on the strip's gear (`StripState.gearAlert`), refreshed by a cheap 2 s tick; a user-chosen pause is shown but isn't
+  a warning. The recovery row offers confirmed "Resume Normal Retention..." while preserving set-aside files.
 - Dev: `PERCH_DEBUG_SHOW=settings` opens it; add `snapshot` to write `settings-<section>.png` per section into
   `SHAKEBOARD_DATA_DIR`.
 - Settings links directly to Accessibility, Login Items, Keyboard Shortcuts and pasteboard privacy. Shelf & Shake
   owns the `reduceOnDrag` toggle and confirmed Clear Shelf action; the strip's Shelf header keeps only the compact
-  drag-out handle and offers confirmed clearing from its context menu.
+  drag-out handle and offers confirmed clearing from its context menu. While the shelf is read-only, copied images
+  stay visible in Recent: `StripState` ignores `hideImageClips` when `shelf.isReadOnly` because the shelf refuses the copy.
 
 ### Themes (`Themes.swift`)
 

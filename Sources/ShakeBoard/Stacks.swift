@@ -36,20 +36,35 @@ struct StackFile: Codable, Equatable {
 
     static let maxArchived = 30
 
-    enum LoadResult: Equatable { case missing, loaded(StackFile), setAside, failed }
+    enum LoadResult: Equatable { case missing, loaded(StackFile), setAside(String), failed }
 
     // missing = fresh install. Undecodable or from a newer ShakeBoard: moved aside (never overwritten) -> start empty.
     // A file that exists but can't be read, or can't be moved aside, is `failed`: the caller must not write over it.
-    static func load(from url: URL) -> LoadResult {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return .missing }
-        guard let data = try? Data(contentsOf: url) else { return .failed }
+    static func load(
+        from url: URL,
+        read: (URL) throws -> Data = { try Data(contentsOf: $0) },
+        move: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) },
+        clock: () -> Date = Date.init
+    ) -> LoadResult {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        let data: Data
+        do {
+            data = try read(url)
+        } catch {
+            return .failed
+        }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         if let f = try? dec.decode(StackFile.self, from: data), f.version <= 1 { return .loaded(f) }
-        let aside = url.deletingLastPathComponent()
-            .appendingPathComponent("stacks.json.unreadable-\(Int(Date().timeIntervalSince1970))")
-        guard (try? fm.moveItem(at: url, to: aside)) != nil else { return .failed }
-        return .setAside
+        let base = url.deletingLastPathComponent()
+        let stem = "stacks.json.unreadable-\(Int(clock().timeIntervalSince1970))"
+        var aside = base.appendingPathComponent(stem)
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: aside.path) {
+            aside = base.appendingPathComponent("\(stem)-\(suffix)")
+            suffix += 1
+        }
+        guard (try? move(url, aside)) != nil else { return .failed }
+        return .setAside(aside.lastPathComponent)
     }
 
     func save(to url: URL) -> Bool {

@@ -42,6 +42,8 @@ final class PasteStack: ObservableObject {
     @Published private(set) var isPaused = false                   // clipboard isn't the ready stack's item
     @Published var notice: String?
     @Published private(set) var lastSaveFailed = false
+    @Published private(set) var setAsideFileName: String?
+    @Published private(set) var readFailed = false
     // "Stack 1 pasted 5 of 5" -- shown in the bar for a few seconds after a stack finishes.
     struct Finished: Equatable { let id: UUID; let name: String; let count: Int }
     @Published private(set) var finished: Finished?
@@ -72,6 +74,7 @@ final class PasteStack: ObservableObject {
     var now: () -> Date = Date.init
     // Called when clips stop being referenced (stack deleted, item removed) so retention applies right away.
     var onPinsReleased: () -> Void = { }
+    var pruneHeld: () -> Bool = { false }
 
     init(store: ClipStore, baseDir: URL) {
         self.store = store
@@ -137,11 +140,19 @@ final class PasteStack: ObservableObject {
     @Published private(set) var readOnly = false
 
     func load() {
+        setAsideFileName = nil
+        readFailed = false
+        readOnly = false
+        lastSaveFailed = false
         var f = StackFile()
         switch StackFile.load(from: url) {
-        case .loaded(let loaded): f = loaded; readOnly = false
-        case .missing, .setAside: readOnly = false
-        case .failed: readOnly = true; lastSaveFailed = true
+        case .loaded(let loaded): f = loaded
+        case .missing: break
+        case .setAside(let name): setAsideFileName = name
+        case .failed:
+            readFailed = true
+            readOnly = true
+            lastSaveFailed = true
         }
         stacks = f.active; archived = f.archived
         collectingID = nil; readyID = nil; cursor = 0
@@ -150,6 +161,7 @@ final class PasteStack: ObservableObject {
 
     // Drop occurrences of clips that no longer exist (history quarantined, clip deleted). Empty archived stacks go.
     func prune(keeping existing: Set<UUID>) {
+        guard !pruneHeld() else { return }
         guard !store.isDegraded else { return }
         var changed = false
         func clean(_ list: inout [ClipStack]) {
