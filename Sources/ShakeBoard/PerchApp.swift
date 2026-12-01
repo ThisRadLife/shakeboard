@@ -178,13 +178,24 @@ final class ShelfModel: ObservableObject {
     private let defaults: UserDefaults
     private let readData: (URL) throws -> Data
     private let moveItem: (URL, URL) throws -> Void
+    private let bookmarkResolver: ShelfBookmarkResolver
+    private let dragBatch: (@MainActor ([URL], Bool, DragBatchBudget) -> [URL])?
+    private let dragBudget: DragBatchBudget
     init(baseDir: URL? = nil, defaults: UserDefaults = PerchPaths.defaults,
          readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
-         moveItem: @escaping (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }) {
+         moveItem: @escaping (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) },
+         bookmarkResolver: @escaping ShelfBookmarkResolver = ShelfBookmark.liveResolver,
+         dragBudget: DragBatchBudget = .standard,
+         dragBatch: (@MainActor ([URL], Bool, DragBatchBudget) -> [URL])? = { urls, reduce, budget in
+             DragImageOptimizer.optimizedBatch(urls, reduce: reduce, budget: budget)
+         }) {
         self.baseDir = baseDir ?? PerchPaths.base
         self.defaults = defaults
         self.readData = readData
         self.moveItem = moveItem
+        self.bookmarkResolver = bookmarkResolver
+        self.dragBudget = dragBudget
+        self.dragBatch = dragBatch
         reduceOnDrag = defaults.bool(forKey: "reduceOnDrag")
     }
 
@@ -290,7 +301,9 @@ final class ShelfModel: ObservableObject {
     // real, Claude-friendly file URL (HEIC->JPEG, optional downscale). Computed at drag start.
     func dragURLs(ordered visible: [ShelfItem] = []) -> [URL] {
         let chosen = selected.isEmpty ? items : items.filter { selected.contains($0.id) }
-        return Self.inVisibleOrder(chosen, like: visible).compactMap { dragURL(for: $0) }
+        let ordered = Self.inVisibleOrder(chosen, like: visible)
+        guard let dragBatch else { return ordered.compactMap { dragURL(for: $0) } }
+        return dragBatch(ordered.compactMap { resolvedDragURL(for: $0) }, reduceOnDrag, dragBudget)
     }
     static func inVisibleOrder(_ chosen: [ShelfItem], like visible: [ShelfItem]) -> [ShelfItem] {
         var remaining = Dictionary(chosen.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -298,12 +311,15 @@ final class ShelfModel: ObservableObject {
         return visibleItems + chosen.compactMap { remaining.removeValue(forKey: $0.id) }
     }
     func dragURL(for item: ShelfItem) -> URL? {
+        guard let original = resolvedDragURL(for: item) else { return nil }
+        guard let dragBatch else { return DragImageOptimizer.optimized(original, reduce: reduceOnDrag) ?? original }
+        return dragBatch([original], reduceOnDrag, dragBudget).first ?? original
+    }
+    private func resolvedDragURL(for item: ShelfItem) -> URL? {
         guard !item.missing else { return nil }
-        var stale = false
         // `missing` is only computed at load(); a file deleted/moved mid-session still looks live.
         // If the bookmark can't resolve or the file is gone NOW, skip it -- never hand out a dead URL.
-        guard let original = try? URL(resolvingBookmarkData: item.bookmark, options: [],
-                                      relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
+        guard let (original, _) = try? ShelfBookmark.resolve(item.bookmark, resolver: bookmarkResolver) else { return nil }
         // Security-scoped bookmark model (P1-10, DECISION: keep the calls).
         // ShakeBoard is NON-sandboxed and creates PLAIN bookmarks (`url.bookmarkData()`, no `.withSecurityScope`),
         // so start/stopAccessingSecurityScopedResource is a harmless no-op today -- `didAccess` comes back
@@ -315,7 +331,7 @@ final class ShelfModel: ObservableObject {
         let didAccess = original.startAccessingSecurityScopedResource()
         defer { if didAccess { original.stopAccessingSecurityScopedResource() } }
         guard FileManager.default.fileExists(atPath: original.path) else { return nil }
-        return DragImageOptimizer.optimized(original, reduce: reduceOnDrag) ?? original
+        return original
     }
 
     @discardableResult
@@ -382,9 +398,7 @@ final class ShelfModel: ObservableObject {
         let uniqueDTOs = dtos.filter { seenIDs.insert($0.id).inserted }
         var needsSave = migrated
         items = uniqueDTOs.map { dto in
-            var stale = false
-            if let url = try? URL(resolvingBookmarkData: dto.bookmark, options: [],
-                                  relativeTo: nil, bookmarkDataIsStale: &stale) {
+            if let (url, stale) = try? ShelfBookmark.resolve(dto.bookmark, resolver: bookmarkResolver) {
                 let missing = !FileManager.default.fileExists(atPath: url.path)
                 var bookmark = dto.bookmark
                 if stale, !missing, let fresh = try? url.bookmarkData() {   // refresh a stale bookmark (F9)
@@ -610,84 +624,238 @@ enum DragImageOptimizer {
         return !overflow && product <= syncMaxPixels
     }
 
+    static func planBatch(_ candidates: [BatchCandidate],
+                          budget: DragBatchBudget) -> Set<Int> {
+        var planned: Set<Int> = []
+        var plannedPixels = 0
+        let countLimit = max(0, budget.maxImageCount)
+        let pixelLimit = max(0, budget.maxSourcePixels)
+
+        for required in [true, false] {
+            for (index, candidate) in candidates.enumerated()
+                where candidate.isRequired == required && !candidate.isCached {
+                let (nextPixels, overflow) = plannedPixels.addingReportingOverflow(candidate.declaredPixels)
+                guard candidate.declaredPixels >= 0, planned.count < countLimit, !overflow,
+                      nextPixels <= pixelLimit else { break }
+                planned.insert(index)
+                plannedPixels = nextPixels
+            }
+        }
+        return planned
+    }
+
+    private struct CacheEntry {
+        let url: URL
+        var lastHandout: Date
+        var sequence: Int
+    }
+
     // (source path | mtime | reduce) -> already-encoded temp URL. Drags run on the main thread only, so
     // the cache is @MainActor-isolated (no lock needed). Lets repeat drags reuse one encode instead of
     // re-decoding + duplicating. (F3/F10/P2-3)
-    @MainActor private static var cache: [String: URL] = [:]
-    // Insertion order for the cache, so it can be bounded FIFO instead of growing all session. (P3-4)
-    @MainActor private static var cacheOrder: [String] = []
+    @MainActor private static var cache: [String: CacheEntry] = [:]
+    @MainActor private static var nextSequence = 0
 
-    static var tempDir: URL {
-        let d = FileManager.default.temporaryDirectory.appendingPathComponent("ShakeBoardDrag", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    static var tempDir: URL { directory() }
+    static func directory(root: URL = FileManager.default.temporaryDirectory,
+                          processID: pid_t = getpid()) -> URL {
+        let d = root.appendingPathComponent("ShakeBoardDrag-\(processID)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        if isRealOwnedDirectory(d) {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: d.path)
+        }
         return d
     }
-    @MainActor static func clearTemp() { cache.removeAll(); cacheOrder.removeAll(); try? FileManager.default.removeItem(at: tempDir) }
+    @MainActor static func clearTemp(root: URL = FileManager.default.temporaryDirectory,
+                                     processID: pid_t = getpid()) {
+        let dir = root.appendingPathComponent("ShakeBoardDrag-\(processID)", isDirectory: true)
+        cache = cache.filter { !$0.value.url.path.hasPrefix(dir.path + "/") }
+        if cache.isEmpty { nextSequence = 0 }
+        if isRealOwnedDirectory(dir) { try? FileManager.default.removeItem(at: dir) }
+    }
+    static func sweepDead(root: URL = FileManager.default.temporaryDirectory,
+                          processID: pid_t = getpid(),
+                          isAlive: (pid_t) -> Bool = { kill($0, 0) == 0 || errno != ESRCH },
+                          now: Date = Date()) {
+        let prefix = "ShakeBoardDrag-"
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+            where name.hasPrefix(prefix) {
+            let suffix = name.dropFirst(prefix.count)
+            guard !suffix.isEmpty, let pid = pid_t(String(suffix)), pid > 0, pid != processID else { continue }
+            let candidate = root.appendingPathComponent(name, isDirectory: true)
+            guard isRealOwnedDirectory(candidate), !isAlive(pid) else { continue }
+            try? FileManager.default.removeItem(at: candidate)
+        }
 
-    // Record an encode in the cache and evict the oldest entry (deleting its temp file) once the cache
-    // exceeds its cap -- otherwise a long session accumulates temp JPEGs until the next launch-clear. (P3-4)
-    @MainActor private static func cache(_ key: String, _ url: URL) {
-        cacheOrder.removeAll { $0 == key }
-        cache[key] = url
-        cacheOrder.append(key)
-        while cacheOrder.count > Limits.optimizerCacheEntries {
-            let old = cacheOrder.removeFirst()
-            if let stale = cache.removeValue(forKey: old) { try? FileManager.default.removeItem(at: stale) }
+        let legacy = root.appendingPathComponent("ShakeBoardDrag", isDirectory: true)
+        guard isRealOwnedDirectory(legacy), isOlderThanLegacyLimit(legacy, now: now) else { return }
+        guard let children = try? FileManager.default.contentsOfDirectory(at: legacy,
+                                                                           includingPropertiesForKeys: nil) else {
+            return
+        }
+        guard children.allSatisfy({ isOlderThanLegacyLimit($0, now: now) }) else { return }
+        try? FileManager.default.removeItem(at: legacy)
+    }
+
+    @MainActor static func sessionEnded(cacheLimit: Int = Limits.optimizerCacheEntries,
+                                        liveWindow: TimeInterval = 120, now: Date = Date()) {
+        trimCache(limit: cacheLimit, liveWindow: liveWindow, now: now, protecting: [])
+    }
+
+    @MainActor private static func trimCache(limit: Int, liveWindow: TimeInterval, now: Date,
+                                             protecting protectedURLs: Set<URL>) {
+        let missing = cache.compactMap { key, entry in
+            FileManager.default.fileExists(atPath: entry.url.path) ? nil : key
+        }
+        for key in missing { cache.removeValue(forKey: key) }
+        while cache.count > limit {
+            guard let oldest = cache
+                .filter({ !protectedURLs.contains($0.value.url)
+                    && now.timeIntervalSince($0.value.lastHandout) >= liveWindow })
+                .min(by: {
+                    if $0.value.lastHandout == $1.value.lastHandout {
+                        return $0.value.sequence < $1.value.sequence
+                    }
+                    return $0.value.lastHandout < $1.value.lastHandout
+                })?.key,
+                let stale = cache.removeValue(forKey: oldest) else { return }
+            try? FileManager.default.removeItem(at: stale.url)
         }
     }
 
     // A Claude-ready temp URL for an image, or nil to drag the original untouched (non-images, or
     // already-friendly formats when not reducing). HEIC is ALWAYS re-encoded -- Claude can't read it.
-    @MainActor static func optimized(_ src: URL, reduce: Bool) -> URL? {
+    @MainActor static func optimized(_ src: URL, reduce: Bool,
+                                     root: URL = FileManager.default.temporaryDirectory,
+                                     processID: pid_t = getpid(),
+                                     cacheLimit: Int = Limits.optimizerCacheEntries) -> URL? {
+        let result = optimizedBatch([src], reduce: reduce,
+                                    budget: DragBatchBudget(maxImageCount: 1,
+                                                            maxSourcePixels: maxSourcePixels),
+                                    root: root, processID: processID, cacheLimit: cacheLimit)
+        guard let url = result.first, url != src else { return nil }
+        return url
+    }
+
+    @MainActor static func optimizedBatch(_ sources: [URL], reduce: Bool,
+                                          budget: DragBatchBudget = .standard,
+                                          root: URL = FileManager.default.temporaryDirectory,
+                                          processID: pid_t = getpid(),
+                                          cacheLimit: Int = Limits.optimizerCacheEntries,
+                                          liveWindow: TimeInterval = 120,
+                                          now: () -> Date = Date.init) -> [URL] {
+        let handoutTime = now()
+        let keys = sources.map { optimizationKey(for: $0, reduce: reduce, root: root, processID: processID) }
+        let requestedKeys = Set(keys.compactMap { $0 }.filter { key in
+            guard let entry = cache[key] else { return false }
+            return FileManager.default.fileExists(atPath: entry.url.path)
+        })
+        let candidates = sources.enumerated().map { index, src -> BatchCandidate in
+            let pixels = declaredPixelCount(src)
+            let key = keys[index]
+            return BatchCandidate(
+                declaredPixels: pixels ?? 0,
+                isRequired: requiresConversion(src),
+                isCached: key == nil || pixels == nil || (key.map { requestedKeys.contains($0) } ?? false)
+            )
+        }
+        let planned = planBatch(candidates, budget: budget)
+        let targetCount = max(0, cacheLimit - planned.count)
+        // A source can itself be a cached file and pass through unchanged.
+        let protectedURLs = Set(sources).union(requestedKeys.compactMap { cache[$0]?.url })
+        trimCache(limit: targetCount, liveWindow: liveWindow, now: handoutTime, protecting: protectedURLs)
+        let urls = sources.enumerated().map { index, src in
+            guard let cacheKey = keys[index] else { return src }
+            if var hit = cache[cacheKey], FileManager.default.fileExists(atPath: hit.url.path) {
+                nextSequence += 1
+                hit.lastHandout = handoutTime
+                hit.sequence = nextSequence
+                cache[cacheKey] = hit
+                return hit.url
+            }
+            cache.removeValue(forKey: cacheKey)
+            guard planned.contains(index) else { return src }
+            guard let source = CGImageSourceCreateWithURL(src as CFURL, nil) else { return src }
+            // Thumbnail API bakes in EXIF orientation and downscales in one pass.
+            let maxPixel = reduce ? claudeMaxEdge : fullResCap
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else { return src }
+            guard let dest = uniqueURL(base: src.deletingPathExtension().lastPathComponent, ext: "jpg",
+                                       root: root, processID: processID) else { return src }
+            guard let out = CGImageDestinationCreateWithURL(
+                dest as CFURL, UTType.jpeg.identifier as CFString, 1, nil
+            ) else { return src }
+            CGImageDestinationAddImage(out, cg,
+                                       [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+            guard CGImageDestinationFinalize(out) else {
+                try? FileManager.default.removeItem(at: dest)
+                return src
+            }
+            nextSequence += 1
+            cache[cacheKey] = CacheEntry(url: dest, lastHandout: handoutTime, sequence: nextSequence)
+            return dest
+        }
+        if cache.count > cacheLimit {
+            trimCache(limit: cacheLimit, liveWindow: liveWindow, now: handoutTime, protecting: Set(urls))
+        }
+        return urls
+    }
+
+    private static func declaredPixelCount(_ src: URL) -> Int? {
+        guard let source = CGImageSourceCreateWithURL(src as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else { return nil }
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        // Reject decompression bombs and anything above the inline latency cap before decoding.
+        guard width > 0, height > 0, !overflow, pixels <= maxSourcePixels,
+              canOptimizeSynchronously(width: width, height: height) else { return nil }
+        return pixels
+    }
+
+    private static func requiresConversion(_ src: URL) -> Bool {
+        guard let type = try? src.resourceValues(forKeys: [.contentTypeKey]).contentType,
+              type.conforms(to: .image) else { return false }
+        return ![UTType.jpeg, .png, .gif, .webP].contains { type.conforms(to: $0) }
+    }
+
+    private static func optimizationKey(for src: URL, reduce: Bool, root: URL,
+                                        processID: pid_t) -> String? {
         guard let type = try? src.resourceValues(forKeys: [.contentTypeKey]).contentType,
               type.conforms(to: .image) else { return nil }
         let friendly = [UTType.jpeg, .png, .gif, .webP].contains { type.conforms(to: $0) }
-        if friendly && !reduce { return nil }                    // JPEG/PNG/... at full size: nothing to do
-        // Reuse a prior encode of the same source+mtime+reduce -- avoids re-decoding on repeat drags and
-        // stops duplicate temp JPEGs from accumulating within a session. (F3/F10)
+        if friendly && !reduce { return nil }
         let mtime = (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?
             .contentModificationDate?.timeIntervalSince1970 ?? 0
-        let cacheKey = "\(src.path)|\(mtime)|\(reduce)"
-        if let cached = cache[cacheKey], FileManager.default.fileExists(atPath: cached.path) { return cached }
-        guard let source = CGImageSourceCreateWithURL(src as CFURL, nil) else { return nil }
-        // Decompression-bomb guard: check the DECLARED dimensions before decoding and bail on absurd
-        // images -- decode cost tracks SOURCE pixels, so a gigapixel image would hang/OOM this
-        // non-sandboxed process. Bailing drags the original untouched.
-        // If the declared dimensions can't be read, BAIL (drag the original untouched) rather than
-        // decoding blind -- a header that omits dimensions must not slip past the bomb guard. (F11)
-        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else { return nil }
-        let (product, overflow) = w.multipliedReportingOverflow(by: h)
-        if w <= 0 || h <= 0 || overflow || product > maxSourcePixels { return nil }
-        // Bounded-synchronous cap: past ~24MP the inline decode+re-encode would stall drag start, so drag
-        // the ORIGINAL untouched instead of blocking. (HEIC over the cap therefore drags as HEIC -- an
-        // accepted trade: a responsive drag beats a converted-but-janky one. Small HEIC still converts.) (P1-5)
-        if !canOptimizeSynchronously(width: w, height: h) { return nil }
-        // Thumbnail API bakes in EXIF orientation and downscales in one pass.
-        let maxPixel = reduce ? claudeMaxEdge : fullResCap
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else { return nil }
-        let dest = uniqueURL(base: src.deletingPathExtension().lastPathComponent, ext: "jpg")
-        guard let out = CGImageDestinationCreateWithURL(dest as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
-        else { return nil }
-        CGImageDestinationAddImage(out, cg, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
-        guard CGImageDestinationFinalize(out) else {
-            try? FileManager.default.removeItem(at: dest)   // don't leave a half-written file squatting the name
-            return nil
-        }
-        cache(cacheKey, dest)
-        return dest
+        return "\(root.path)|\(processID)|\(src.path)|\(mtime)|\(reduce)"
     }
-    private static func uniqueURL(base: String, ext: String) -> URL {
+
+    private static func isRealOwnedDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0
+            && info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+            && info.st_uid == getuid()
+    }
+
+    private static func isOlderThanLegacyLimit(_ url: URL, now: Date) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+                            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+        return now.timeIntervalSince(modified) > 24 * 3600
+    }
+    private static func uniqueURL(base: String, ext: String, root: URL, processID: pid_t) -> URL? {
         let fm = FileManager.default
-        var url = tempDir.appendingPathComponent("\(base).\(ext)")
+        let dir = directory(root: root, processID: processID)
+        guard isRealOwnedDirectory(dir) else { return nil }
+        var url = dir.appendingPathComponent("\(base).\(ext)")
         var n = 2
-        while fm.fileExists(atPath: url.path) { url = tempDir.appendingPathComponent("\(base) \(n).\(ext)"); n += 1 }
+        while fm.fileExists(atPath: url.path) { url = dir.appendingPathComponent("\(base) \(n).\(ext)"); n += 1 }
         return url
     }
 }
@@ -895,6 +1063,17 @@ final class ShelfPanel: NSPanel {
 }
 
 // MARK: - App
+
+enum ImageCopyPlan: Equatable {
+    case none
+    case openStrip
+    case placeInOpenStrip
+}
+
+enum ImageCaptureAction: Equatable {
+    case ingestToShelf
+    case none
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -1121,7 +1300,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         healLoginItem()
         promptForAccessibilityIfNeeded()   // shake dies silently without it (esp. after an OS upgrade)
-        DragImageOptimizer.clearTemp()      // discard stale drag-out JPEGs from a previous run
+        DragImageOptimizer.clearTemp()      // clear our pid first: the sweep skips it, and the pid may be reused
+        DragImageOptimizer.sweepDead()      // discard drag JPEGs left by other dead processes
         StripExport.clear()                 // and text/image files exported by a previous run's drags
         sweepStaleHandoffs()                // purge handoff/promise dirs orphaned by a crash or rejected share
         PreviewTempDir.sweep()              // Quick Look temp files left by a dead process
@@ -1330,13 +1510,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // Passive reveal (shake, a copied image, a share): shown but NOT key, auto-hides.
-    private func reveal(byShake: Bool = false) {
+    private func reveal(byShake: Bool = false, newShelfImage: UUID? = nil) {
         guard panel != nil else { pendingReveal = true; return }
+        if !shelfShown { stripState.dismissTransientPrompts() }
         if !byShake && !shelfShown { shakeToggle.reset() }   // a copy/share opened it, not a shake
         if stripState.summoned { return }            // already up and in use
-        // Opening, or something new arrived (a copied image, a share): show the newest copy at the left edge.
+        // An opening or share goes home. A copied shelf image uses its own idle/busy placement rules.
         // A shake on an already-shown strip leaves where you scrolled alone.
-        if !shelfShown || !byShake { stripState.goHome() }
+        if !shelfShown || !byShake {
+            if let newShelfImage {
+                // The left-button state covers an external drag and ShakeBoard's AppKit drag session.
+                _ = stripState.revealForNewShelfImage(
+                    newShelfImage, stripWasShown: shelfShown, summoned: stripState.summoned,
+                    isPreviewing: strip.previewShowing,
+                    isDragging: NSEvent.pressedMouseButtons & 1 != 0)
+            } else {
+                stripState.goHome()
+            }
+        }
         positionStrip()
         showPanel()
         scheduleHide(after: Timing.autoHideAfterReveal)
@@ -1346,6 +1537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // app you were in. The panel is nonactivating, so that app stays frontmost the whole time.
     func summonStrip(notice: String? = nil) {
         guard let panel else { pendingReveal = true; return }
+        stripState.dismissTransientPrompts()
         shakeToggle.reset()   // Command-Space owns it now: a shake won't close it
         cancelHide()
         strip.target = strip.frontmostPID()
@@ -1414,6 +1606,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Fade out, then orderOut and restore alpha for the next reveal. The token guard drops the orderOut if
     // a reveal happened during the fade. (P2-2)
     private func hidePanel() {
+        stripState.dismissTransientPrompts()
         guard let panel, panel.isVisible else { return }
         guard !quickLook.isActive(for: .shelf) else { return }   // keep the strip while its preview is up (or landing)
         shelfShown = false
@@ -1629,9 +1822,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: clipboard capture -> history (+ copied images -> shelf)
 
-    // Global shortcuts (HotKeys.swift): Command-Space shows/hides the strip; the optional, user-recorded
-    // stack shortcut (unset by default) toggles the paste stack. Failures are listed in Settings > Shortcuts
-    // (a Command-Space failure also opens Settings at launch -- without it there's no way in).
+    // Global shortcuts (HotKeys.swift): the recordable strip shortcut (Command-Space by default) shows/hides the
+    // strip; the optional stack shortcut toggles the paste stack. Failures are listed in Settings > Shortcuts
+    // (a strip shortcut failure also opens Settings at launch -- without it there's no way in).
     private func setupHotKeys() {
         let keys = PerchHotKeys(defaults: defaults,
                                 onToggleStrip: { [weak self] in self?.toggleShelf() },
@@ -2091,6 +2284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         motionMonitor = nil
         themeStore.flushPendingSave()   // a color edit made <300 ms before Command-Q
         quickLook.close()       // deletes any preview temp files
+        DragImageOptimizer.clearTemp()  // this process's optimized drag images
         StripExport.clear()     // drag-out copies of clip text/images
         pasteStack.stop()       // restore the user's clipboard if the stack still owns it
         _ = ocrService.flushShelfCacheWrites(timeout: 1) // cache cleanup never waits behind Vision
@@ -2155,7 +2349,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func didCapture(_ clip: Clip, isNew: Bool, capturedChangeCount: Int, target: UUID?,
                             hiddenFromAI: Bool) {
         if isNew, clip.kind == .image { ocrService.enqueue(clip, priority: true) }
-        if clip.kind == .image, addImagesToShelf { ingestOwnedImage(from: clip, hiddenFromAI: hiddenFromAI) }
+        if clip.kind == .image {
+            switch Self.imageCaptureAction(
+                addImagesToShelf: addImagesToShelf,
+                showOnImageCopy: PerchPrefs(defaults: defaults).showOnImageCopy,
+                lastReveal: lastImageReveal,
+                now: Date()
+            ) {
+            case .ingestToShelf:
+                ingestOwnedImage(from: clip, hiddenFromAI: hiddenFromAI)
+            case .none:
+                break
+            }
+        }
         clipboardDidCapture?(clip, capturedChangeCount, target)
     }
     // Hook for the paste stacks: the clip, the pasteboard changeCount it was read at, and the stack that was
@@ -2163,18 +2369,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var clipboardDidCapture: ((Clip, Int, UUID?) -> Void)?
 
     // Copy a clipboard image into Shelf/ (never point the shelf at a Clips/ sidecar: history retention would
-    // delete it) and shelve it as an owned copy. Dedupes against images already on the shelf by content, rolls
-    // the file back if the add doesn't land, and reveals the shelf at most once per burst of copies.
+    // delete it) and shelve it as an owned copy. Dedupes against images already on the shelf by content and rolls
+    // the file back if the add doesn't land. Opening reveals are limited to once per burst.
     @discardableResult
     func ingestOwnedImage(from clip: Clip, hiddenFromAI: Bool = false) -> Bool {
         let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         var landedAny = false
+        var firstLandedID: UUID?
         for (i, src) in clipStore.imageURLs(for: clip).enumerated() {   // multi-image copies shelve each image
             guard let data = try? Data(contentsOf: src) else { continue }
             if let existing = ownedShelfItem(matching: data) {
                 model.add([existing.url], owned: true)   // already there: make it the newest, don't duplicate
                 ocrService.reuseOCR(from: clip, imageIndex: i, for: existing)
                 if hiddenFromAI { AIHiddenShelf(defaults: defaults).hide(existing.id) }
+                if firstLandedID == nil { firstLandedID = existing.id }
                 landedAny = true
                 continue
             }
@@ -2192,20 +2400,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let added = model.items.first(where: { $0.url.standardizedFileURL == dest.standardizedFileURL }) {
                 ocrService.reuseOCR(from: clip, imageIndex: i, for: added)
                 if hiddenFromAI { AIHiddenShelf(defaults: defaults).hide(added.id) }
+                if firstLandedID == nil { firstLandedID = added.id }
             }
             landedAny = true
         }
         if landedAny {
             let show = PerchPrefs(defaults: defaults).showOnImageCopy
-            if Self.shouldRevealForImage(showOnImageCopy: show, lastReveal: lastImageReveal, now: Date()) { reveal() }
-            if show { lastImageReveal = Date() }
+            let now = Date()
+            switch Self.imageCopyPlan(showOnImageCopy: show, lastReveal: lastImageReveal, now: now,
+                                      stripShown: shelfShown, summoned: stripState.summoned) {
+            case .openStrip:
+                reveal(newShelfImage: firstLandedID)
+                lastImageReveal = now
+            case .placeInOpenStrip:
+                let outcome = stripState.revealForNewShelfImage(
+                    firstLandedID, stripWasShown: true, summoned: false,
+                    isPreviewing: strip.previewShowing,
+                    isDragging: NSEvent.pressedMouseButtons & 1 != 0)
+                if outcome == .leftAlone { return landedAny }
+                positionStrip()
+                showPanel()
+                scheduleHide(after: Timing.autoHideAfterReveal)
+            case .none:
+                break
+            }
         }
         return landedAny
     }
-    // The ONLY capture-time reveal (copied images and copied screenshots both arrive here): respects the
-    // "Show ShakeBoard when an image is copied" pref and shows at most once per 2 s burst.
+    // Opening for a copied image respects the reveal preference and happens at most once per 2 s burst.
     nonisolated static func shouldRevealForImage(showOnImageCopy: Bool, lastReveal: Date, now: Date) -> Bool {
         showOnImageCopy && now.timeIntervalSince(lastReveal) > 2
+    }
+    nonisolated static func imageCaptureAction(addImagesToShelf: Bool, showOnImageCopy _: Bool,
+                                               lastReveal _: Date, now _: Date) -> ImageCaptureAction {
+        addImagesToShelf ? .ingestToShelf : .none
+    }
+    nonisolated static func imageCopyPlan(showOnImageCopy: Bool, lastReveal: Date, now: Date,
+                                          stripShown: Bool, summoned: Bool) -> ImageCopyPlan {
+        if summoned { return .none }
+        if stripShown { return .placeInOpenStrip }
+        if shouldRevealForImage(showOnImageCopy: showOnImageCopy, lastReveal: lastReveal, now: now) {
+            return .openStrip
+        }
+        return .none
     }
     private func ownedShelfItem(matching data: Data) -> ShelfItem? {
         for item in model.items where item.ownedCopy && !item.missing && item.url.pathExtension.lowercased() == "png" {
@@ -2249,7 +2486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // A cold launch you started yourself shows Settings once; a login-item launch stays silent; a failed
-    // Command-Space opens Settings on Shortcuts even at login (it's the only other way in).
+    // A failed effective strip shortcut opens Settings on Shortcuts even at login (it's the only other way in).
     private func greetAtLaunch() {
         let debugShow = PerchPaths.overrideDir != nil && ProcessInfo.processInfo.environment["PERCH_DEBUG_SHOW"] != nil
         defer { launchFinished = true }
@@ -2301,6 +2538,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.pasteboardAccessStatus = { PasteboardAccessStatus.current() }
         a.openAccessibility = { [weak self] in self?.openAccessibilitySettings() }
         a.openPasteboardSettings = { SystemSettingsLink.open(.pasteboard) }
+        a.stripShortcut = { [weak self] in self?.hotKeys?.stripShortcut ?? .toggleStrip }
+        a.setStripShortcut = { [weak self] combo in
+            guard let self, let keys = self.hotKeys else { return .rejected }
+            let result = keys.setStripShortcut(combo)
+            self.refreshSettings(full: false)
+            return result
+        }
         a.stackShortcut = { [weak self] in self?.hotKeys?.stackShortcut }
         a.setStackShortcut = { [weak self] combo in
             guard let self, let keys = self.hotKeys else { return false }
@@ -2310,6 +2554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         a.stackShortcutFailed = { [weak self] in self?.hotKeys?.stackFailed ?? false }
         a.stripShortcutFailed = { [weak self] in self?.hotKeys?.stripFailed ?? false }
+        a.suspendShortcuts = { [weak self] on in self?.hotKeys?.suspendShortcuts(on) }
         a.suspendStackShortcut = { [weak self] on in self?.hotKeys?.suspendStackShortcut(on) }
         a.calibrate = { [weak self] in self?.calibrateShake() }
         a.cancelCalibration = { [weak self] in self?.cancelCalibration() }
@@ -2506,4 +2751,8 @@ final class DragSourceView: NSView, NSDraggingSource {
     }
     func draggingSession(_ session: NSDraggingSession,
                          sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint,
+                         operation: NSDragOperation) {
+        DragImageOptimizer.sessionEnded()
+    }
 }

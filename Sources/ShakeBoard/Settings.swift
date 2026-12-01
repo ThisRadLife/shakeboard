@@ -33,6 +33,27 @@ struct PerchPrefs {
     static let dayChoices = [1, 7, 30]
     static let sensitivities: [(label: String, value: Double)] = [("Tight", 0.05), ("Medium", 0.15), ("Loose", 0.30)]
     static let defaultCount = 200, defaultDays = 7, defaultVariance = 0.15
+    static let historyLimitsHint = "Copies are removed when whichever limit is reached first. Pinned cards never expire."
+    static let stripShortcutKey = "stripShortcut"
+
+    var stripShortcut: HotKeyCombo {
+        get {
+            let storedStack = HotKeyCombo(plist: defaults.object(forKey: PerchHotKeys.stackShortcutKey))
+            let stack = storedStack?.isAllowedForStack == true ? storedStack : nil
+            guard let combo = HotKeyCombo(plist: defaults.object(forKey: Self.stripShortcutKey)),
+                  combo.isAllowedForStrip(stackShortcut: stack) else { return .toggleStrip }
+            return combo
+        }
+        set {
+            let storedStack = HotKeyCombo(plist: defaults.object(forKey: PerchHotKeys.stackShortcutKey))
+            let stack = storedStack?.isAllowedForStack == true ? storedStack : nil
+            if newValue == .toggleStrip {
+                defaults.removeObject(forKey: Self.stripShortcutKey)
+            } else if newValue.isAllowedForStrip(stackShortcut: stack) {
+                defaults.set(newValue.plist, forKey: Self.stripShortcutKey)
+            }
+        }
+    }
 
     var themeSelected: String {
         get { defaults.string(forKey: "themeSelected") ?? "system" }
@@ -479,6 +500,11 @@ extension HotKeyCombo {
     }
 }
 
+enum ShortcutRecorderTarget: Equatable {
+    case strip
+    case stack
+}
+
 enum ShortcutRecorderLogic {
     enum Verdict: Equatable { case accept(HotKeyCombo), reject(String), cancel, clear, keepWaiting }
 
@@ -506,6 +532,43 @@ enum ShortcutRecorderLogic {
         }
         return .reject("\(c.displayName) is a standard shortcut in every app -- pick another.")
     }
+
+    static func verdict(keyCode: UInt16, flags: NSEvent.ModifierFlags, target: ShortcutRecorderTarget,
+                        otherShortcut: HotKeyCombo?) -> Verdict {
+        if modifierKeys.contains(Int(keyCode)) { return .keepWaiting }
+        let mods = flags.intersection([.command, .shift, .option, .control])
+        if mods.isEmpty && keyCode == UInt16(kVK_Escape) { return .cancel }
+        if mods.isEmpty && (keyCode == UInt16(kVK_Delete) || keyCode == UInt16(kVK_ForwardDelete)) { return .clear }
+        return verdict(for: HotKeyCombo(keyCode: keyCode, cocoaFlags: flags),
+                       target: target, otherShortcut: otherShortcut)
+    }
+
+    static func verdict(for combo: HotKeyCombo, target: ShortcutRecorderTarget,
+                        otherShortcut: HotKeyCombo?) -> Verdict {
+        let allowed: Bool
+        switch target {
+        case .strip: allowed = combo.isAllowedForStrip(stackShortcut: otherShortcut)
+        case .stack: allowed = combo.isAllowedForStack(stripShortcut: otherShortcut ?? .toggleStrip)
+        }
+        if allowed { return .accept(combo) }
+        if combo.modifiers & UInt32(cmdKey | optionKey | controlKey) == 0 {
+            return .reject("Use Command, Control or Option with a key.")
+        }
+        if combo == otherShortcut {
+            switch target {
+            case .strip: return .reject("\(combo.displayName) is already the paste stack shortcut -- pick another.")
+            case .stack: return .reject("\(combo.displayName) already shows ShakeBoard -- pick another.")
+            }
+        }
+        if combo.modifiers & UInt32(cmdKey) != 0,
+           [kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_X].contains(Int(combo.keyCode)) {
+            return .reject("\(combo.displayName) is copy, paste or cut in every app -- pick another.")
+        }
+        if combo == .toggleStrip {
+            return .reject("Command-Space already shows ShakeBoard -- pick another.")
+        }
+        return .reject("\(combo.displayName) is a standard shortcut in every app -- pick another.")
+    }
 }
 
 // MARK: - Model
@@ -523,10 +586,13 @@ final class SettingsModel: ObservableObject {
         var pasteboardAccessStatus: () -> PasteboardAccessStatus = { .checkInSystemSettings }
         var openAccessibility: () -> Void = {}
         var openPasteboardSettings: () -> Void = {}
+        var stripShortcut: () -> HotKeyCombo = { .toggleStrip }
+        var setStripShortcut: (HotKeyCombo?) -> ShortcutChangeResult = { _ in .rejected }
         var stackShortcut: () -> HotKeyCombo? = { nil }
         var setStackShortcut: (HotKeyCombo?) -> Bool = { _ in false }
         var stackShortcutFailed: () -> Bool = { false }
         var stripShortcutFailed: () -> Bool = { false }
+        var suspendShortcuts: (Bool) -> Void = { _ in }
         var suspendStackShortcut: (Bool) -> Void = { _ in }
         var calibrate: () -> Void = {}
         var cancelCalibration: () -> Void = {}
@@ -544,14 +610,16 @@ final class SettingsModel: ObservableObject {
     }
 
     @Published var prefs: PerchPrefs
-    // Leaving Shortcuts ends a recording (otherwise the saved stack shortcut would stay unregistered).
+    // Leaving Shortcuts ends a recording (otherwise the saved shortcuts would stay unregistered).
     @Published var section: SettingsSection = .general { didSet { if section != .shortcuts { stopRecording() } } }
     @Published private(set) var alerts: [SettingsAlert] = []
     @Published private(set) var launchAtLogin = false
     @Published private(set) var accessibilityTrusted = true
     @Published private(set) var pasteboardAccessStatus: PasteboardAccessStatus = .checkInSystemSettings
+    @Published private(set) var stripShortcutName = HotKeyCombo.toggleStrip.displayName
     @Published private(set) var stackShortcutName: String?
     @Published private(set) var recording = false
+    @Published private(set) var recordingTarget: ShortcutRecorderTarget?
     @Published var recorderMessage: String?
     @Published var calibration: Calibration = .idle
     @Published private(set) var counts: (history: Int, pinned: Int, shelf: Int, owned: Int) = (0, 0, 0, 0)
@@ -577,6 +645,7 @@ final class SettingsModel: ObservableObject {
         ClearHistoryMessage.text(pinnedCount: counts.pinned, inputs: lastAlertInputs)
     }
     var shouldShowUpdateChoice: Bool { updatesConfigured && !prefs.updateChoiceMade }
+    var stripShortcutIsCustom: Bool { actions.stripShortcut() != .toggleStrip }
     func alerts(in s: SettingsSection) -> [SettingsAlert] { alerts.filter { $0.section == s } }
 
     // Pull live state (cheap; called on open, on a timer while open, and whenever a failure flag moves).
@@ -591,6 +660,8 @@ final class SettingsModel: ObservableObject {
         guard full else { return }
         let login = actions.launchAtLoginEnabled()
         if login != launchAtLogin { launchAtLogin = login }
+        let stripName = actions.stripShortcut().displayName
+        if stripName != stripShortcutName { stripShortcutName = stripName }
         let name = actions.stackShortcut()?.displayName
         if name != stackShortcutName { stackShortcutName = name }
         let c = actions.counts()
@@ -632,39 +703,63 @@ final class SettingsModel: ObservableObject {
     func setLaunchAtLogin(_ on: Bool) { actions.setLaunchAtLogin(on); launchAtLogin = actions.launchAtLoginEnabled() }
     func dismissRenameWelcome() { update { $0.showRenameWelcome = false } }
 
-    // Recording the stack shortcut. While recording, the current one is unregistered so it can be re-typed.
-    func startRecording() {
+    // While recording, both shortcuts are unregistered so either current combination reaches the recorder.
+    func startRecording(_ target: ShortcutRecorderTarget = .stack) {
         guard !recording else { return }
         recorderMessage = nil
         recording = true
+        recordingTarget = target
+        actions.suspendShortcuts(true)
         actions.suspendStackShortcut(true)
     }
     func stopRecording() {
         guard recording else { return }
         recording = false
+        recordingTarget = nil
+        actions.suspendShortcuts(false)
         actions.suspendStackShortcut(false)
+        stripShortcutName = actions.stripShortcut().displayName
         stackShortcutName = actions.stackShortcut()?.displayName
-        if actions.stackShortcutFailed(), let n = stackShortcutName {
+        if actions.stripShortcutFailed() {
+            recorderMessage = "\(stripShortcutName) is taken by another app -- pick another."
+        } else if actions.stackShortcutFailed(), let n = stackShortcutName {
             recorderMessage = "\(n) is taken by another app -- pick another."
+        } else {
+            recorderMessage = nil
         }
     }
     // Returns true when the key press was consumed by the recorder.
     @discardableResult
     func handleRecorderKey(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
-        guard recording else { return false }
+        guard recording, let target = recordingTarget else { return false }
         // Cmd-W / Cmd-Q keep closing and quitting: end the recording and let the event through.
         let mods = flags.intersection([.command, .shift, .option, .control])
         if mods == .command, keyCode == UInt16(kVK_ANSI_W) || keyCode == UInt16(kVK_ANSI_Q) {
             stopRecording(); return false
         }
-        switch ShortcutRecorderLogic.verdict(keyCode: keyCode, flags: flags) {
+        let other = target == .strip ? actions.stackShortcut() : actions.stripShortcut()
+        switch ShortcutRecorderLogic.verdict(keyCode: keyCode, flags: flags,
+                                             target: target, otherShortcut: other) {
         case .keepWaiting: break
         case .cancel: recorderMessage = nil; stopRecording()
-        case .clear: _ = actions.setStackShortcut(nil); recorderMessage = nil; stopRecording()
+        case .clear:
+            if target == .strip {
+                handleStripChange(nil)
+            } else {
+                _ = actions.setStackShortcut(nil)
+                recorderMessage = nil
+                stopRecording()
+            }
         case .reject(let why): recorderMessage = why
         case .accept(let c):
-            if actions.setStackShortcut(c) { recorderMessage = nil; stopRecording() }
-            else { recorderMessage = "\(c.displayName) can't be used -- pick another." }
+            if target == .strip {
+                handleStripChange(c)
+            } else if actions.setStackShortcut(c) {
+                recorderMessage = nil
+                stopRecording()
+            } else {
+                recorderMessage = "\(c.displayName) can't be used -- pick another."
+            }
         }
         return true
     }
@@ -672,6 +767,30 @@ final class SettingsModel: ObservableObject {
         _ = actions.setStackShortcut(nil)
         recorderMessage = nil
         stackShortcutName = actions.stackShortcut()?.displayName
+    }
+
+    func resetStripShortcut() {
+        let result = actions.setStripShortcut(nil)
+        if result == .registrationFailed {
+            recorderMessage = "\(HotKeyCombo.toggleStrip.displayName) is taken by another app -- pick another."
+        } else if result == .success {
+            recorderMessage = nil
+        }
+        stripShortcutName = actions.stripShortcut().displayName
+    }
+
+    private func handleStripChange(_ combo: HotKeyCombo?) {
+        let requested = combo ?? .toggleStrip
+        switch actions.setStripShortcut(combo) {
+        case .success:
+            recorderMessage = nil
+            stopRecording()
+        case .rejected:
+            recorderMessage = "\(requested.displayName) can't be used -- pick another."
+        case .registrationFailed:
+            recorderMessage = "\(requested.displayName) is taken by another app -- pick another."
+        }
+        stripShortcutName = actions.stripShortcut().displayName
     }
 
     func addIgnoredApp(bundleID: String) { update { $0.ignoredApps = $0.ignoredApps + [bundleID] } }
@@ -1293,15 +1412,27 @@ private struct ShortcutsPane: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
         SettingsGroup(title: "Global shortcuts") {
-            HStack {
-                Text("Show or hide ShakeBoard")
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Show or hide ShakeBoard")
+                    Hint("Command-Space by default.")
+                }
                 Spacer()
-                KeyCap(text: "\u{2318} Space")
+                if model.recordingTarget == .strip {
+                    KeyCap(text: "Type a shortcut\u{2026}", active: true)
+                    Button("Cancel") { model.stopRecording() }
+                } else {
+                    KeyCap(text: model.stripShortcutName)
+                    Button(model.stripShortcutIsCustom ? "Change" : "Record") { model.startRecording(.strip) }
+                        .disabled(model.recording)
+                    if model.stripShortcutIsCustom {
+                        Button("Reset to default") { model.resetStripShortcut() }
+                            .disabled(model.recording)
+                    }
+                }
             }
             HStack {
-                Hint(model.actions.stripShortcutFailed()
-                     ? "Command-Space is taken. Move Spotlight off Command-Space in Keyboard Shortcuts."
-                     : "Move Spotlight off Command-Space in Keyboard Shortcuts.")
+                Hint(ShortcutText.stripHint)
                 Spacer()
                 Button("Open Keyboard Shortcuts Settings") { SystemSettingsLink.open(.keyboardShortcuts) }
                     .controlSize(.small)
@@ -1313,19 +1444,24 @@ private struct ShortcutsPane: View {
                     Hint("Optional. The Stack button in the strip always works.")
                 }
                 Spacer()
-                if model.recording {
+                if model.recordingTarget == .stack {
                     KeyCap(text: "Type a shortcut\u{2026}", active: true)
                     Button("Cancel") { model.stopRecording() }
                 } else {
                     KeyCap(text: model.stackShortcutName ?? "Not set", dim: model.stackShortcutName == nil)
-                    Button(model.stackShortcutName == nil ? "Record" : "Change") { model.startRecording() }
-                    if model.stackShortcutName != nil { Button("Clear") { model.clearStackShortcut() } }
+                    Button(model.stackShortcutName == nil ? "Record" : "Change") { model.startRecording(.stack) }
+                        .disabled(model.recording)
+                    if model.stackShortcutName != nil {
+                        Button("Clear") { model.clearStackShortcut() }.disabled(model.recording)
+                    }
                 }
             }
             if let msg = model.recorderMessage {
                 Text(msg).font(.system(size: 11)).foregroundStyle(.orange)
             } else if model.recording {
-                Hint("Press keys with Command, Control or Option. Esc cancels, Delete clears.")
+                Hint(model.recordingTarget == .strip
+                     ? "Press keys with Command, Control or Option. Esc cancels, Delete resets to default."
+                     : "Press keys with Command, Control or Option. Esc cancels, Delete clears.")
             }
         }
         SettingsGroup(title: "In the strip") {
@@ -1374,7 +1510,7 @@ private struct ClipboardPane: View {
                     ForEach(PerchPrefs.dayChoices, id: \.self) { Text($0 == 1 ? "1 day" : "\($0) days").tag($0) }
                 }.labelsHidden().frame(width: 100)
             }
-            Hint("Pinned cards never expire. \(model.counts.history) in history now, \(model.counts.pinned) pinned.")
+            Hint("\(PerchPrefs.historyLimitsHint) \(model.counts.history) in history now, \(model.counts.pinned) pinned.")
             Toggle("Recognize text in images", isOn: model.binding(\.recognizeTextInImages))
             Hint("Finds text in copied images on this Mac so you can search and copy it. Nothing leaves your Mac. Turning this off deletes recognized text.")
             HStack {

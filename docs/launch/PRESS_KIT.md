@@ -24,7 +24,7 @@ ShakeBoard is an open-source macOS app that keeps clipboard history, a file drag
 | Coming | Homebrew cask; encrypted backup and sync through a folder, network share, or iCloud Drive |
 | Press contact | To be chosen before publication |
 
-ShakeBoard opens as a full-width strip along the bottom of the screen. It can hold copied text, highlighted code, links, images, and files, plus files parked on a separate drag shelf. A mouse shake or Command-Space reveals the strip. Named pinboards keep reusable copies close. Paste stacks collect copies and paste them in order with Command-V.
+ShakeBoard opens as a full-width strip along the bottom of the screen. It can hold copied text, highlighted code, links, images, and files, plus files parked on a separate drag shelf. A mouse shake reveals the strip; Command-Space by default does too. Named pinboards keep reusable copies close. Paste stacks collect copies and paste them in order with Command-V.
 
 OCR uses Apple Vision on the Mac. The optional MCP bridge works with Claude Code and Codex. It does not return image pixels or file contents. Redaction is pattern-based and cannot catch every secret.
 

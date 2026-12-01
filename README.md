@@ -23,7 +23,7 @@ ShakeBoard keeps the things you copy and the files you are moving in one full-wi
 
 ## Clipboard history
 
-Text, highlighted code, links, images, and copied files become clear cards in one full-width strip. Search your history, press Return to paste, or use Shift-Return for plain text. Reveal ShakeBoard by shaking the mouse or pressing Command-Space.
+Text, highlighted code, links, images, and copied files become clear cards in one full-width strip. Search your history, press Return to paste, or use Shift-Return for plain text. Reveal ShakeBoard by shaking the mouse or pressing Command-Space by default (you can record another shortcut in Settings).
 
 <img src="site/assets/screens/strip.png" width="1100" height="174" alt="ShakeBoard showing a mixed clipboard history in the bottom strip">
 
@@ -150,7 +150,7 @@ No. Normal paste works normally. A stack advances only after you mark it Ready t
 
 ### What if Command-Space already opens Spotlight?
 
-Move Spotlight to another shortcut in System Settings, or change ShakeBoard's shortcut in Settings. ShakeBoard reports a shortcut conflict instead of silently swallowing the key.
+macOS does not report whether another app or the system is using a shortcut, so ShakeBoard cannot detect that Spotlight owns Command-Space. Move Spotlight's shortcut in System Settings > Keyboard Shortcuts, or record another shortcut in Settings > Shortcuts. If registration fails for another reason, ShakeBoard shows the failure in Settings.
 
 ### Can ShakeBoard read text in images?
 

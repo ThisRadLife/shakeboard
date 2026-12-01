@@ -12,7 +12,7 @@ Show HN: ShakeBoard - local clipboard history and drag shelf for macOS
 
 I built ShakeBoard because clipboard history and moving files around were two versions of the same problem: I needed a temporary place for things while I worked.
 
-ShakeBoard is one full-width strip at the bottom of the Mac. It keeps text, highlighted code, links, images, copied files, and files you drag onto its shelf. Shake the mouse or press Command-Space to open it.
+ShakeBoard is one full-width strip at the bottom of the Mac. It keeps text, highlighted code, links, images, copied files, and files you drag onto its shelf. Shake the mouse or press Command-Space by default to open it.
 
 The part I use most is paste stacks. You can collect several copies, mark a stack Ready, and then Command-V pastes each item in order. There are also named pinboards, on-device OCR, Quick Look, editing and text transforms, and custom color themes.
 
@@ -30,7 +30,7 @@ I made ShakeBoard: an open-source clipboard history, drag shelf, and paste-stack
 
 ### Body
 
-ShakeBoard lives in one strip across the bottom of your Mac. Shake the mouse or press Command-Space and it shows recent text, highlighted code, links, images, copied files, and files you parked on its drag shelf.
+ShakeBoard lives in one strip across the bottom of your Mac. Shake the mouse or press Command-Space by default and it shows recent text, highlighted code, links, images, copied files, and files you parked on its drag shelf.
 
 You can search history, keep reusable copies in named pinboards, preview with Space, edit or clean up text, and use on-device OCR to search words inside copied images.
 

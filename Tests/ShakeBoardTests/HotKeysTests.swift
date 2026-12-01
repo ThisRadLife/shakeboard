@@ -16,6 +16,7 @@ final class FakeRegistrar: HotKeyRegistrar {
         deinit { let k = keyCode; let o = owner; MainActor.assumeIsolated { o?.unregistered.append(k) } }
     }
     var refuse: Set<UInt32> = []
+    var refuseCombinations: Set<HotKeyCombo> = []
     var unregistered: [UInt32] = []
     private(set) var attempts: [(UInt32, UInt32)] = []
     private var live: [WeakReg] = []
@@ -23,7 +24,8 @@ final class FakeRegistrar: HotKeyRegistrar {
 
     func register(keyCode: UInt32, modifiers: UInt32, action: @escaping () -> Void) -> HotKeyRegistration? {
         attempts.append((keyCode, modifiers))
-        guard !refuse.contains(keyCode) else { return nil }
+        guard !refuse.contains(keyCode),
+              !refuseCombinations.contains(HotKeyCombo(keyCode: keyCode, modifiers: modifiers)) else { return nil }
         let r = Reg(keyCode, modifiers, action); r.owner = self
         live.append(WeakReg(reg: r))
         return r
