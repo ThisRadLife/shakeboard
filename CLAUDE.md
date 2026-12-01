@@ -183,11 +183,13 @@ The one-copy guard is per user session, so it never blocks another logged-in use
 
 After the unit-test guard, the lock decision is the first action in `applicationWillFinishLaunching`, before migration,
 preferences, `model.load()`, every other store and the URL ingest handler. A duplicate touches no data: it registers a
-forwarding `shakeboard://` handler, forwards share URLs to the lock owner, asks the owner to show itself through the
-existing reopen behavior, waits for both the share-forward and show-request completions under one shared 3 s cap, and
-exits; a login-item duplicate forwards but stays silent. If the lock PID cannot be verified, fallback is allowed only
-when exactly one other copy with the same bundle ID is running; an ambiguous or missing owner receives no forward or
-show request, leaving any share handoff untouched. If the guard cannot be set up for a reason other than contention,
+forwarding `shakeboard://` handler and forwards share URLs to the lock owner. When it forwarded one, it does not ask the
+owner to show itself: a share must never steal focus, and the owner's reopen would open Settings. It waits for the
+forward completions plus a 0.25 s grace (a completion is not delivery) under one shared 3 s cap, then exits. Only a
+duplicate with no `shakeboard://` URL asks the owner to show itself through the existing reopen behavior and waits for
+that request; a login-item duplicate forwards but never shows. If the lock PID cannot be verified, fallback is allowed
+only when exactly one other copy with the same bundle ID is running; an ambiguous or missing owner receives no forward
+or show request, leaving any share handoff untouched. If the guard cannot be set up for a reason other than contention,
 ShakeBoard runs unguarded and shows the reason in Settings >
 General, because refusing to run would make an iconless agent unreachable while running unguarded matches prior behavior.
 
@@ -386,7 +388,8 @@ If the hold cannot be written, that launch fails closed in memory.
   **Command-Q** in the strip (quit -- the strip's key monitor only sees events aimed at its own panel, so it's never
   global; Cmd-Q is ignored while editing, Cmd-comma isn't).
 - `applicationShouldHandleReopen` (relaunch from Spotlight / Finder / Dock while running) opens Settings and
-  reveals (not summons) the strip. A duplicate launch asks the running owner to show itself through this same reopen.
+  reveals (not summons) the strip. A duplicate launch with no share URL asks the running owner to show itself through
+  this same reopen; one that forwarded a share URL does not.
 - There is no launch-time strip reveal. At launch, `LaunchGreeting` decides: a cold launch you started shows Settings once (General); a login-item launch
   (`keyAELaunchedAsLogInItem`, or within 3 min of the console login in utmpx -- SMAppService doesn't always set the
   flag, and only when launch-at-login is on) stays silent; a validated Share-Extension cold launch stays silent

@@ -255,6 +255,8 @@ final class DuplicateLaunchCoordinator {
     typealias ShowOwner = (_ ownerBundleURL: URL,
                            _ completion: @escaping (Result<Void, Error>) -> Void) -> Void
 
+    static let forwardGrace: TimeInterval = 0.25
+
     private let owner: SingleInstanceRunningCopy?
     private let isLoginLaunch: () -> Bool
     private let forward: Forward
@@ -286,6 +288,7 @@ final class DuplicateLaunchCoordinator {
 
     func finish(urls: [URL], timeout: TimeInterval = 3) {
         let deadline = now() + timeout
+        let shareURLs = urls.filter { $0.scheme?.lowercased() == PerchID.scheme }
         guard let owner else {
             if urls.contains(where: { $0.scheme?.lowercased() == PerchID.scheme }) {
                 logger("ShakeBoard duplicate launch: couldn't identify the owner; leaving the share handoff untouched")
@@ -295,16 +298,21 @@ final class DuplicateLaunchCoordinator {
         }
 
         let state = PendingState()
-        for url in urls where url.scheme?.lowercased() == PerchID.scheme {
+        for url in shareURLs {
             state.addForward()
             forward(url, owner.bundleURL) { [logger] result in
-                if case .failure(let error) = result {
+                let succeeded: Bool
+                switch result {
+                case .success:
+                    succeeded = true
+                case .failure(let error):
+                    succeeded = false
                     logger("ShakeBoard duplicate launch: couldn't forward a share URL: \(error)")
                 }
-                state.completeForward()
+                state.completeForward(succeeded: succeeded)
             }
         }
-        if !isLoginLaunch() {
+        if !isLoginLaunch() && shareURLs.isEmpty {
             state.addShow()
             showOwner(owner.bundleURL) { [logger] result in
                 if case .failure(let error) = result {
@@ -328,12 +336,20 @@ final class DuplicateLaunchCoordinator {
             }
             sleep(min(ProcessLockWait.pollInterval, remaining))
         }
+        if state.didForwardSucceed {
+            // Forward completion is not delivery; the URL reaches the owner a few ms later, as the old show step allowed.
+            let graceEnd = min(now() + Self.forwardGrace, deadline)
+            while now() < graceEnd {
+                sleep(min(ProcessLockWait.pollInterval, graceEnd - now()))
+            }
+        }
         terminate()
     }
 
     private final class PendingState {
         private let lock = NSLock()
         private var forwardCount = 0
+        private var forwardSucceeded = false
         private var showPending = false
 
         var hasPending: Bool {
@@ -344,8 +360,17 @@ final class DuplicateLaunchCoordinator {
             lock.lock(); defer { lock.unlock() }
             return (forwardCount, showPending)
         }
+        var didForwardSucceed: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return forwardSucceeded
+        }
         func addForward() { lock.lock(); forwardCount += 1; lock.unlock() }
-        func completeForward() { lock.lock(); forwardCount = max(0, forwardCount - 1); lock.unlock() }
+        func completeForward(succeeded: Bool) {
+            lock.lock()
+            forwardCount = max(0, forwardCount - 1)
+            forwardSucceeded = forwardSucceeded || succeeded
+            lock.unlock()
+        }
         func addShow() { lock.lock(); showPending = true; lock.unlock() }
         func completeShow() { lock.lock(); showPending = false; lock.unlock() }
     }

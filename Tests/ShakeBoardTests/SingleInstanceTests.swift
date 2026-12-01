@@ -303,31 +303,44 @@ final class SingleInstanceTests: XCTestCase {
         }
     }
 
-    func testDuplicateSkipsGuardedBodyWaitsForForwardsShowsOnceAndTerminatesOnce() {
+    func testDuplicateForwardsShareWithoutShowingGracesThenTerminatesOnce() {
         let owner = copy(pid: 22, path: root.appendingPathComponent("Owner.app"))
         var forwarded = 0
         var completions: [(Result<Void, Error>) -> Void] = []
         var shown = 0
         var terminated = 0
         var time: TimeInterval = 0
+        var completionTime: TimeInterval?
+        var terminationTime: TimeInterval?
         var order: [String] = []
         let coordinator = DuplicateLaunchCoordinator(
             owner: owner, isLoginLaunch: { false },
             forward: { _, _, done in
                 forwarded += 1
-                completions.append { result in order.append("complete"); done(result) }
+                completions.append { result in
+                    completionTime = time
+                    order.append("complete")
+                    done(result)
+                }
             },
             showOwner: { _, done in shown += 1; done(.success(())) },
-            terminate: { terminated += 1; order.append("terminate") },
+            terminate: {
+                terminated += 1
+                terminationTime = time
+                order.append("terminate")
+            },
             sleep: { time += $0; completions.forEach { $0(.success(())) }; completions.removeAll() },
             now: { time }
         )
         coordinator.finish(urls: [URL(string: "shakeboard://add?dir=/tmp/one")!])
         XCTAssertEqual(forwarded, 1)
-        XCTAssertEqual(shown, 1)
+        XCTAssertEqual(shown, 0)
         XCTAssertEqual(terminated, 1)
         XCTAssertTrue(completions.isEmpty)
         XCTAssertEqual(order, ["complete", "terminate"])
+        let grace = (terminationTime ?? 0) - (completionTime ?? 0)
+        XCTAssertGreaterThanOrEqual(grace, 0.25 - 0.0001)
+        XCTAssertLessThanOrEqual(grace, 0.25 + 0.051)
 
         var guarded = 0
         let result = SingleInstanceLaunch.begin(
@@ -335,6 +348,121 @@ final class SingleInstanceTests: XCTestCase {
         )
         if case .duplicate = result {} else { XCTFail("expected duplicate") }
         XCTAssertEqual(guarded, 0)
+    }
+
+    func testDuplicateWithNonShakeBoardURLShowsWithoutForwardingOrGrace() {
+        let owner = copy(pid: 22, path: root.appendingPathComponent("Owner.app"))
+        var forwarded = 0
+        var shown = 0
+        var terminated = 0
+        DuplicateLaunchCoordinator(
+            owner: owner, isLoginLaunch: { false },
+            forward: { _, _, _ in forwarded += 1 },
+            showOwner: { _, done in shown += 1; done(.success(())) },
+            terminate: { terminated += 1 },
+            sleep: { _ in XCTFail("an immediate show must not sleep") }, now: { 0 }
+        ).finish(urls: [URL(string: "https://example.com/x")!])
+        XCTAssertEqual(forwarded, 0)
+        XCTAssertEqual(shown, 1)
+        XCTAssertEqual(terminated, 1)
+    }
+
+    func testDuplicateWithoutURLsShowsWithoutGrace() {
+        let owner = copy(pid: 22, path: root.appendingPathComponent("Owner.app"))
+        var shown = 0
+        var terminated = 0
+        DuplicateLaunchCoordinator(
+            owner: owner, isLoginLaunch: { false },
+            forward: { _, _, _ in XCTFail("there is no URL to forward") },
+            showOwner: { _, done in shown += 1; done(.success(())) },
+            terminate: { terminated += 1 },
+            sleep: { _ in XCTFail("an immediate show must not sleep") }, now: { 0 }
+        ).finish(urls: [])
+        XCTAssertEqual(shown, 1)
+        XCTAssertEqual(terminated, 1)
+    }
+
+    func testDuplicateWithMixedURLsForwardsOnlyShareWithoutShowing() {
+        let owner = copy(pid: 22, path: root.appendingPathComponent("Owner.app"))
+        let share = URL(string: "shakeboard://add?dir=/tmp/mixed")!
+        var forwarded: [URL] = []
+        var shown = 0
+        DuplicateLaunchCoordinator(
+            owner: owner, isLoginLaunch: { false },
+            forward: { url, _, done in forwarded.append(url); done(.failure(POSIXError(.EIO))) },
+            showOwner: { _, done in shown += 1; done(.success(())) },
+            terminate: {}, sleep: { _ in XCTFail("a failed forward must not grace") }, now: { 0 },
+            logger: { _ in }
+        ).finish(urls: [URL(string: "https://example.com/x")!, share])
+        XCTAssertEqual(forwarded, [share])
+        XCTAssertEqual(shown, 0)
+    }
+
+    func testFailedForwardDoesNotShowOrGraceAndStillTerminates() {
+        let owner = copy(pid: 22, path: root.appendingPathComponent("Owner.app"))
+        var shown = 0
+        var terminated = 0
+        var logs: [String] = []
+        DuplicateLaunchCoordinator(
+            owner: owner, isLoginLaunch: { false },
+            forward: { _, _, done in done(.failure(POSIXError(.EIO))) },
+            showOwner: { _, done in shown += 1; done(.success(())) },
+            terminate: { terminated += 1 },
+            sleep: { _ in XCTFail("a failed forward must not grace") }, now: { 0 },
+            logger: { logs.append($0) }
+        ).finish(urls: [URL(string: "shakeboard://add?dir=/tmp/failure")!])
+        XCTAssertEqual(shown, 0)
+        XCTAssertEqual(terminated, 1)
+        XCTAssertTrue(logs.contains { $0.contains("couldn't forward a share URL") })
+    }
+
+    func testForwardThatNeverCompletesDoesNotShowOrGracePastTheCap() {
+        let owner = copy(pid: 22, path: root.appendingPathComponent("Owner.app"))
+        var shown = 0
+        var terminated = 0
+        var time: TimeInterval = 0
+        var logs: [String] = []
+        DuplicateLaunchCoordinator(
+            owner: owner, isLoginLaunch: { false },
+            forward: { _, _, _ in },
+            showOwner: { _, done in shown += 1; done(.success(())) },
+            terminate: { terminated += 1 },
+            sleep: { time += $0 }, now: { time }, logger: { logs.append($0) }
+        ).finish(urls: [URL(string: "shakeboard://add?dir=/tmp/timeout")!])
+        XCTAssertEqual(shown, 0)
+        XCTAssertEqual(terminated, 1)
+        XCTAssertEqual(time, 3, accuracy: 0.051)
+        XCTAssertTrue(logs.contains { $0.contains("timed out") && $0.contains("forwarding") })
+    }
+
+    func testLoginDuplicateWithSuccessfulForwardGracesBeforeTerminating() {
+        let owner = copy(pid: 22, path: root.appendingPathComponent("Owner.app"))
+        var forwarded = 0
+        var shown = 0
+        var time: TimeInterval = 0
+        var completion: ((Result<Void, Error>) -> Void)?
+        var completionTime: TimeInterval?
+        var terminationTime: TimeInterval?
+        DuplicateLaunchCoordinator(
+            owner: owner, isLoginLaunch: { true },
+            forward: { _, _, done in
+                forwarded += 1
+                completion = { result in completionTime = time; done(result) }
+            },
+            showOwner: { _, _ in shown += 1 },
+            terminate: { terminationTime = time },
+            sleep: { interval in
+                time += interval
+                completion?(.success(()))
+                completion = nil
+            },
+            now: { time }
+        ).finish(urls: [URL(string: "shakeboard://add?dir=/tmp/login")!])
+        XCTAssertEqual(forwarded, 1)
+        XCTAssertEqual(shown, 0)
+        let grace = (terminationTime ?? 0) - (completionTime ?? 0)
+        XCTAssertGreaterThanOrEqual(grace, 0.25 - 0.0001)
+        XCTAssertLessThanOrEqual(grace, 0.25 + 0.051)
     }
 
     func testLoginDuplicateForwardsButDoesNotShowAndTimeoutStillTerminates() {
