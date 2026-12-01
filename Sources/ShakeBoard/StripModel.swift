@@ -376,11 +376,13 @@ struct StripSections: Equatable {
         }
         var s = StripSections()
         s.pinned = pins.compactMap { byID[$0] }.filter(clipMatches)
-        s.files = files.filter { f in
+        let matchingFiles = files.filter { f in
             filter.matchesShelfFile(isImage: isImageFile(f))
                 && (q.isEmpty || f.url.lastPathComponent.lowercased().contains(q)
                     || fileOCR(f)?.contains(q) == true)
         }
+        // Shelf storage is oldest-to-newest; Recent is newest-first, and hidden image clips live on the shelf.
+        s.files = filter == .images || filter == .files ? Array(matchingFiles.reversed()) : matchingFiles
         s.recent = Array(clips.filter { c in
             !pinSet.contains(c.id) && !(hideImageClips && c.kind == .image) && clipMatches(c)
         }.prefix(maxRecent))

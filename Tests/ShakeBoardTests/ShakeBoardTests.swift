@@ -150,17 +150,20 @@ final class ShakeBoardTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: plainOriginal.path))
     }
 
-    // MARK: - Dedup (P1-3): duplicate add moves the existing chip to front, no double-shelving
+    // MARK: - Dedup (P1-3): duplicate add moves the existing chip to the newest end, no double-shelving
 
-    func testAddDedup_movesExistingToFront() throws {
+    func testAddDedup_movesExistingToNewestEnd() throws {
         let model = ShelfModel(baseDir: tmp)
         let a = try makeFile("a.txt")
         let b = try makeFile("b.txt")
-        model.add([a, b])
-        XCTAssertEqual(model.items.map { $0.url.lastPathComponent }, ["a.txt", "b.txt"])
-        model.add([b])   // re-add the second one
-        XCTAssertEqual(model.items.count, 2, "duplicate must not double-shelve")
-        XCTAssertEqual(model.items.first?.url.lastPathComponent, "b.txt", "duplicate moves to front")
+        let c = try makeFile("c.txt")
+        model.add([a, b, c])
+        model.add([a])
+        XCTAssertEqual(model.items.count, 3, "duplicate must not double-shelve")
+        XCTAssertEqual(model.items.map { $0.url.lastPathComponent }, ["b.txt", "c.txt", "a.txt"])
+        model.add([a])
+        XCTAssertEqual(model.items.map { $0.url.lastPathComponent }, ["b.txt", "c.txt", "a.txt"],
+                       "re-adding the newest item must not change the order")
     }
 
     // MARK: - Persistence round-trip
