@@ -200,11 +200,70 @@ final class StripHostedScrollTests: XCTestCase {
         return actual
     }
 
+    private let settledOriginMovementTolerance: CGFloat = 1.5
+
+    @discardableResult
+    private func waitForSettledOrigin(_ predicate: @escaping (CGFloat) -> Bool,
+                                      stableFor: TimeInterval = 0.35,
+                                      timeout: TimeInterval = 15, message: String,
+                                      file: StaticString = #filePath, line: UInt = #line) -> CGFloat {
+        let deadline = Date().addingTimeInterval(timeout)
+        var actual = cardsOrigin(assertUnique: false) ?? -1
+        var stableOrigin: CGFloat?
+        var stableSince: Date?
+        var settled = false
+
+        repeat {
+            hostingView?.layoutSubtreeIfNeeded()
+            let now = Date()
+            if !state.homing, let origin = cardsOrigin(assertUnique: false), predicate(origin) {
+                actual = origin
+                if let startOrigin = stableOrigin,
+                   abs(origin - startOrigin) <= settledOriginMovementTolerance {
+                    if let since = stableSince, now.timeIntervalSince(since) >= stableFor {
+                        settled = true
+                        break
+                    }
+                } else {
+                    stableOrigin = origin
+                    stableSince = now
+                }
+            } else {
+                actual = cardsOrigin(assertUnique: false) ?? -1
+                stableOrigin = nil
+                stableSince = nil
+            }
+            RunLoop.main.run(until: min(deadline, Date().addingTimeInterval(0.02)))
+        } while Date() < deadline
+
+        hostingView?.layoutSubtreeIfNeeded()
+        let finalHoming = state.homing
+        let finalOrigin = cardsOrigin(assertUnique: false)
+        if let finalOrigin {
+            actual = finalOrigin
+        }
+        if !settled, !finalHoming, let finalOrigin, predicate(finalOrigin),
+           let startOrigin = stableOrigin, let since = stableSince,
+           abs(finalOrigin - startOrigin) <= settledOriginMovementTolerance,
+           Date().timeIntervalSince(since) >= stableFor {
+            settled = true
+        }
+        if let scroll = findCardsScrollView(assertUnique: true, file: file, line: line) {
+            actual = scroll.contentView.bounds.origin.x
+        }
+        if !settled {
+            XCTFail("\(message); last origin.x = \(actual), homing = \(state.homing)",
+                    file: file, line: line)
+        }
+        return actual
+    }
+
     @discardableResult
     private func waitForStart(_ context: String, timeout: TimeInterval = 5,
                               file: StaticString = #filePath, line: UInt = #line) -> CGFloat {
-        waitForOrigin({ $0 >= 0 && $0 <= 3 }, timeout: timeout,
-                      message: "\(context) did not return to the left edge", file: file, line: line)
+        waitForSettledOrigin({ $0 >= 0 && $0 <= 3 }, timeout: timeout,
+                             message: "\(context) did not return to the left edge",
+                             file: file, line: line)
     }
 
     @discardableResult
@@ -215,8 +274,11 @@ final class StripHostedScrollTests: XCTestCase {
         XCTAssertGreaterThan(target, 100, "card content is not wider than the viewport", file: file, line: line)
         scroll.contentView.scroll(to: NSPoint(x: target, y: 0))
         scroll.reflectScrolledClipView(scroll.contentView)
-        return waitForOrigin({ $0 > 100 }, message: "programmatic middle scroll did not move",
-                             file: file, line: line)
+        waitForOrigin({ $0 > 100 }, message: "programmatic middle scroll did not move",
+                      file: file, line: line)
+        return waitForSettledOrigin({ $0 > 100 },
+                                    message: "programmatic middle scroll did not settle",
+                                    file: file, line: line)
     }
 
     private func sectionWidth(_ count: Int) -> CGFloat {
@@ -244,9 +306,9 @@ final class StripHostedScrollTests: XCTestCase {
         let expected = expectedRecentOrigin()
         XCTAssertGreaterThan(expected, 5_000, "hosted shelf is not wide enough for the sanity check",
                              file: file, line: line)
-        let actual = waitForOrigin({ abs($0 - expected) <= 12 }, timeout: 7,
-                                   message: "\(context) missed newest Recent; expected \(expected)",
-                                   file: file, line: line)
+        let actual = waitForSettledOrigin({ abs($0 - expected) <= 12 }, timeout: 7,
+                                          message: "\(context) missed newest Recent; expected \(expected)",
+                                          file: file, line: line)
         XCTAssertGreaterThan(actual, 5_000, "newest Recent should be beyond the 60-file shelf",
                              file: file, line: line)
         return actual
@@ -334,17 +396,20 @@ final class StripHostedScrollTests: XCTestCase {
         try prepareHostedStrip()
         state.selectFilter(.images)
         waitForStart("initial Images selection")
-        scrollToMiddle()
+        let middle = scrollToMiddle()
+        XCTAssertFalse(state.homing)
 
         let added = try makeFile("img-60.png")
         XCTAssertEqual(shelf.add([added]), 1)
         let rep = RawRep(type: ClipTypes.plainText, data: Data("Copy number 40".utf8))
         _ = ingest([rep], at: Date(timeIntervalSince1970: 1_800_000_200),
                    description: "ingest another text clip")
-        pump(for: 0.3)
+        pump(for: 0.6)
 
         let actual = cardsOrigin() ?? -1
         XCTAssertGreaterThan(actual, 100,
                              "new content unexpectedly jumped Images back home; actual origin.x = \(actual)")
+        XCTAssertEqual(actual, middle, accuracy: 5,
+                       "new content unexpectedly moved Images; middle origin.x = \(middle), actual origin.x = \(actual)")
     }
 }

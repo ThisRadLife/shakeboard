@@ -169,6 +169,56 @@ final class CategoryScrollOrderTests: XCTestCase {
         XCTAssertEqual(state.scrollHome, expectedScrollHome, "re-clicking All must re-home")
     }
 
+    func testOlderGoHomeSafetyTimerDoesNotClearNewerHoming() throws {
+        let state = makeState(shelf: try makeShelf([]))
+        state.homingSafetyDelay = 0.3
+
+        let t0 = Date()
+        state.goHome()
+        let secondHomeTime = t0.addingTimeInterval(0.15)
+        while Date() < secondHomeTime {
+            RunLoop.main.run(until: min(Date().addingTimeInterval(0.01), secondHomeTime))
+        }
+
+        let t1 = Date()
+        state.goHome()
+        let sampleStart = t0.addingTimeInterval(0.32)
+        let sampleEnd = t1.addingTimeInterval(0.27)
+        var samples = 0
+        while Date() < sampleEnd {
+            let now = Date()
+            if now > sampleStart && now < sampleEnd {
+                XCTAssertTrue(state.homing)
+                samples += 1
+            }
+            RunLoop.main.run(until: min(Date().addingTimeInterval(0.01), sampleEnd))
+        }
+        XCTAssertGreaterThan(samples, 3)
+
+        let finalDeadline = t1.addingTimeInterval(0.6)
+        while Date() < finalDeadline {
+            RunLoop.main.run(until: min(Date().addingTimeInterval(0.01), finalDeadline))
+        }
+        XCTAssertFalse(state.homing)
+    }
+
+    func testFinishingAnOlderHomeDoesNotEndNewerHoming() throws {
+        let state = makeState(shelf: try makeShelf([]))
+        let initial = state.homingGeneration
+
+        state.goHome()
+        XCTAssertEqual(state.homingGeneration, initial + 1)
+        let older = state.homingGeneration
+
+        state.goHome()
+        XCTAssertEqual(state.homingGeneration, older + 1)
+        state.endHoming(generation: older)
+        XCTAssertTrue(state.homing)
+
+        state.endHoming(generation: state.homingGeneration)
+        XCTAssertFalse(state.homing)
+    }
+
     func testNewShelfCopyAndClipDoNotRequestHomeScroll() throws {
         let shelf = try makeShelf(["a.png", "b.png"])
         let state = makeState(shelf: shelf)

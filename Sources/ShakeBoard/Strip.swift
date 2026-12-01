@@ -107,6 +107,8 @@ final class StripState: ObservableObject {
     @Published var focusSearch = 0                   // bump to put the caret in the search field
     @Published var scrollHome = 0                    // bump on every open: scroll the newest copy to the left edge
     var homing = false                               // a home scroll is pending: the cursor's own scroll stands down
+    private(set) var homingGeneration = 0
+    var homingSafetyDelay: TimeInterval = 0.5
     @Published var editing: EditSession?             // Cmd-E draft (survives the strip hiding; Esc drops it)
     @Published var editSaving = false                // a save is in flight: repeats are ignored
     @Published var renamingBoardID: UUID?
@@ -178,10 +180,18 @@ final class StripState: ObservableObject {
     /// buried the newest copy screens away.
     func goHome() {
         homing = true
+        homingGeneration &+= 1
+        let generation = homingGeneration
         resetCursor()
         scrollHome += 1
-        // Safety: if the card list isn't on screen to finish the home scroll, don't mute cursor scrolling forever.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.homing = false }
+        // Safety: scoped to its own goHome so an older timer cannot end a newer home. If the card list isn't on
+        // screen to finish the home scroll, don't mute cursor scrolling forever.
+        DispatchQueue.main.asyncAfter(deadline: .now() + homingSafetyDelay) { [weak self] in
+            self?.endHoming(generation: generation)
+        }
+    }
+    func endHoming(generation: Int) {
+        if generation == homingGeneration { homing = false }
     }
     /// The card an open scrolls to is the leftmost in categories and boards. All prefers the newest Recent copy.
     var homeTarget: CardID? {
@@ -1407,9 +1417,10 @@ struct StripView: View {
     }
 
     private func finishHomeScroll(_ proxy: ScrollViewProxy) {
+        let generation = state.homingGeneration
         DispatchQueue.main.async {
             if let target = state.homeTarget { proxy.scrollTo(target, anchor: .leading) }
-            state.homing = false
+            state.endHoming(generation: generation)
         }
     }
 
