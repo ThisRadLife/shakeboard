@@ -55,6 +55,14 @@ Unit tests must never access the real general pasteboard or the real
 `~/Library/Application Support/ShakeBoard` directory. Inject pasteboard, filesystem, clock, and event dependencies and
 use a temporary directory or test defaults suite.
 
+### Run the release script tests
+
+Run the shell fixtures for the release and publication gates:
+
+```bash
+scripts/tests/run-all.sh
+```
+
 ## Run a development build safely
 
 Always set `SHAKEBOARD_DATA_DIR` to a disposable scratch directory before launching a development build. The legacy

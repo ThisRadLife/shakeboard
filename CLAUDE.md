@@ -51,6 +51,7 @@ The Release key guard skips unsigned builds (`CODE_SIGNING_ALLOWED=NO`, e.g. CI)
 The app dependency is pinned to Sparkle 2.10.1's immutable revision in `Project.swift`; do not loosen it to a mutable
 version tag.
 Release builds remove Sparkle's unused XPC services (the app is non-sandboxed) and re-sign its nested helpers with the Developer ID identity before Xcode seals the app.
+See `docs/RELEASING.md` for the release gates and recovery flow. Run `scripts/tests/run-all.sh` for the shell fixtures that cover the release and publication scripts.
 
 - **Never build into a DerivedData path inside iCloud Drive.** `codesign`
   chokes on iCloud's extended attributes — always use `/tmp` or another non-iCloud path.

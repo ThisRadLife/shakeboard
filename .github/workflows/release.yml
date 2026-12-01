@@ -21,11 +21,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require the tag to point at master
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin master
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/master || { echo "Tag $GITHUB_REF_NAME is not on master" >&2; exit 1; }
+      - name: Require the tag to be the current master tip
+        run: scripts/release-gate.sh tag-at-tip "$GITHUB_REF_NAME" origin master
+
+      - name: Require a higher build number
+        run: scripts/release-gate.sh build-number "$GITHUB_REF_NAME"
 
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
@@ -50,6 +50,18 @@ jobs:
 
       - name: Generate project
         run: tuist generate --no-open
+
+      # Secrets are deliberately not exposed to this test step.
+      - name: Run tests (no secrets)
+        run: |
+          xcodebuild test \
+            -workspace ShakeBoard.xcworkspace \
+            -scheme ShakeBoardTests \
+            -destination 'platform=macOS' \
+            -derivedDataPath /tmp/shakeboard-release-tests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
 
       - name: Import signing and notarization credentials
         env:

@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/build-number.sh
+source "$SCRIPT_DIR/lib/build-number.sh"
+
 SPARKLE_VERSION="2.10.1"
 SPARKLE_ARCHIVE="Sparkle-${SPARKLE_VERSION}.tar.xz"
 SPARKLE_ARCHIVE_SHA256="1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27"
@@ -12,9 +16,11 @@ usage() {
   cat <<'EOF'
 Usage: scripts/publish-appcast.sh [--dry-run] [--yes] vX.Y.Z
 
-Downloads and verifies a published ShakeBoard release, signs its DMG update
-with the Sparkle EdDSA key in the login Keychain, and updates appcast.xml on
-gh-pages. Set SHAKEBOARD_REPO=owner/repo to use another repository.
+Downloads and verifies a published ShakeBoard release, requires a higher build
+number than every appcast item, signs its DMG update with the Sparkle EdDSA key
+in the login Keychain, verifies that signature against the app's SUPublicEDKey,
+and updates appcast.xml on gh-pages. Set SHAKEBOARD_REPO=owner/repo to use
+another repository.
 
 Options:
   --dry-run  Write /tmp/ShakeBoard-appcast-X.Y.Z.xml without committing or pushing.
@@ -49,7 +55,7 @@ if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
-for TOOL in gh git shasum xcrun spctl hdiutil xmllint codesign; do
+for TOOL in gh git shasum xcrun spctl hdiutil xmllint codesign swiftc; do
   command -v "$TOOL" >/dev/null || { echo "Required tool not found: $TOOL" >&2; exit 1; }
 done
 
@@ -62,7 +68,12 @@ VERSION="${TAG#v}"
 DMG_NAME="ShakeBoard-${VERSION}.dmg"
 SHA_NAME="${DMG_NAME}.sha256"
 ASSET_URL="https://github.com/${REPO}/releases/download/${TAG}/${DMG_NAME}"
-PUBLISH_REPO_URL="https://github.com/${REPO}.git"
+# Test-only escape hatch for local bare repositories. Normal publishes always derive
+# the destination from SHAKEBOARD_REPO and never use the checkout's origin remote.
+PUBLISH_REPO_URL="${SHAKEBOARD_PUBLISH_URL:-https://github.com/${REPO}.git}"
+if [[ -n "${SHAKEBOARD_PUBLISH_URL:-}" ]]; then
+  echo "Warning: using non-default publish URL: $PUBLISH_REPO_URL" >&2
+fi
 ROOT_DIR="$(git rev-parse --show-toplevel)"
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/shakeboard-appcast.XXXXXX")"
 WORKTREE_DIR="$TEMP_DIR/gh-pages"
@@ -141,6 +152,10 @@ if [[ -z "$SIGN_UPDATE" ]]; then
   echo "Sparkle sign_update was not found in $SPARKLE_ARCHIVE" >&2
   exit 1
 fi
+if ! swiftc -O -o "$TEMP_DIR/verify-ed-signature" "$SCRIPT_DIR/verify-ed-signature.swift"; then
+  echo "Could not compile the Ed25519 signature verifier; nothing was signed" >&2
+  exit 1
+fi
 
 FILE_LENGTH="$(stat -f '%z' "$TEMP_DIR/$DMG_NAME")"
 
@@ -155,6 +170,7 @@ fi
 BUILD_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Contents/Info.plist")"
 SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Contents/Info.plist")"
+SPARKLE_PUBLIC_KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
 if [[ "$SHORT_VERSION" != "$VERSION" ]]; then
   echo "DMG app version $SHORT_VERSION does not match tag version $VERSION" >&2
   exit 1
@@ -165,6 +181,10 @@ if [[ ! "$BUILD_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
 fi
 if [[ "$BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" ]]; then
   echo "DMG app bundle ID $BUNDLE_ID does not match $EXPECTED_BUNDLE_ID" >&2
+  exit 1
+fi
+if [[ -z "$SPARKLE_PUBLIC_KEY" || "$SPARKLE_PUBLIC_KEY" == "UNSET_SPARKLE_PUBLIC_ED_KEY" ]]; then
+  echo "DMG app has no usable SUPublicEDKey" >&2
   exit 1
 fi
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
@@ -190,18 +210,9 @@ git -C "$ROOT_DIR" fetch "$PUBLISH_REPO_URL" "refs/heads/gh-pages:$FETCH_REF"
 git -C "$ROOT_DIR" worktree add -b "$WORKTREE_BRANCH" "$WORKTREE_DIR" "$FETCH_REF" >/dev/null
 WORKTREE_ADDED=1
 
-# sign_update retrieves the EdDSA private key from the maintainer's login Keychain.
-# The script deliberately has no private-key command-line argument or environment variable.
-SIGNATURE_OUTPUT="$("$SIGN_UPDATE" "$TEMP_DIR/$DMG_NAME")"
-ED_SIGNATURE="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' <<< "$SIGNATURE_OUTPUT")"
-if [[ -z "$ED_SIGNATURE" ]]; then
-  echo "Could not parse sparkle:edSignature from sign_update output" >&2
-  printf '%s\n' "$SIGNATURE_OUTPUT" >&2
-  exit 1
-fi
-
 OLD_ITEMS="$TEMP_DIR/old-items.xml"
 OLD_ITEM_COUNT=0
+EXISTING_BUILD_VERSIONS=()
 if [[ -f "$WORKTREE_DIR/appcast.xml" ]]; then
   xmllint --noout "$WORKTREE_DIR/appcast.xml"
   MATCHING_ITEM_COUNT="$(xmllint --xpath \
@@ -215,6 +226,36 @@ if [[ -f "$WORKTREE_DIR/appcast.xml" ]]; then
     "count(/*[local-name()='rss']/*[local-name()='channel']/*[local-name()='item'])" \
     "$WORKTREE_DIR/appcast.xml")"
   if (( OLD_ITEM_COUNT > 0 )); then
+    ITEM_INDEX=1
+    while (( ITEM_INDEX <= OLD_ITEM_COUNT )); do
+      CHILD_VERSION="$(xmllint --xpath \
+        "string((/*[local-name()='rss']/*[local-name()='channel']/*[local-name()='item'][$ITEM_INDEX]/*[local-name()='version'])[1])" \
+        "$WORKTREE_DIR/appcast.xml")"
+      ENCLOSURE_VERSION="$(xmllint --xpath \
+        "string((/*[local-name()='rss']/*[local-name()='channel']/*[local-name()='item'][$ITEM_INDEX]/*[local-name()='enclosure']/@*[local-name()='version'])[1])" \
+        "$WORKTREE_DIR/appcast.xml")"
+      CHILD_VERSION="$(printf '%s' "$CHILD_VERSION" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      ENCLOSURE_VERSION="$(printf '%s' "$ENCLOSURE_VERSION" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      if [[ -z "$CHILD_VERSION" && -z "$ENCLOSURE_VERSION" ]]; then
+        echo "Appcast item $ITEM_INDEX has no sparkle:version; refusing to sign" >&2
+        exit 1
+      fi
+      if [[ -n "$CHILD_VERSION" ]]; then
+        if ! build_number_is_valid "$CHILD_VERSION"; then
+          echo "Appcast item $ITEM_INDEX has a non-numeric sparkle:version: $CHILD_VERSION" >&2
+          exit 1
+        fi
+        EXISTING_BUILD_VERSIONS+=("$CHILD_VERSION")
+      fi
+      if [[ -n "$ENCLOSURE_VERSION" ]]; then
+        if ! build_number_is_valid "$ENCLOSURE_VERSION"; then
+          echo "Appcast item $ITEM_INDEX has a non-numeric enclosure sparkle:version: $ENCLOSURE_VERSION" >&2
+          exit 1
+        fi
+        EXISTING_BUILD_VERSIONS+=("$ENCLOSURE_VERSION")
+      fi
+      ITEM_INDEX=$((ITEM_INDEX + 1))
+    done
     xmllint --xpath \
       "/*[local-name()='rss']/*[local-name()='channel']/*[local-name()='item']" \
       "$WORKTREE_DIR/appcast.xml" > "$OLD_ITEMS"
@@ -224,6 +265,30 @@ if [[ -f "$WORKTREE_DIR/appcast.xml" ]]; then
 else
   : > "$OLD_ITEMS"
 fi
+
+if (( ${#EXISTING_BUILD_VERSIONS[@]} > 0 )); then
+  if ! build_number_greater_than_all "$BUILD_VERSION" "${EXISTING_BUILD_VERSIONS[@]}"; then
+    echo "The release build number must be strictly greater than every existing appcast entry." >&2
+    echo "Bump CURRENT_PROJECT_VERSION and cut a new release. Nothing was signed, committed, or pushed." >&2
+    exit 1
+  fi
+fi
+
+# sign_update retrieves the EdDSA private key from the maintainer's login Keychain.
+# The script deliberately has no private-key command-line argument or environment variable.
+SIGNATURE_OUTPUT="$("$SIGN_UPDATE" "$TEMP_DIR/$DMG_NAME")"
+ED_SIGNATURE="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' <<< "$SIGNATURE_OUTPUT")"
+if [[ -z "$ED_SIGNATURE" ]]; then
+  echo "Could not parse sparkle:edSignature from sign_update output" >&2
+  printf '%s\n' "$SIGNATURE_OUTPUT" >&2
+  exit 1
+fi
+if ! "$TEMP_DIR/verify-ed-signature" "$SPARKLE_PUBLIC_KEY" "$ED_SIGNATURE" "$TEMP_DIR/$DMG_NAME"; then
+  echo "The signature produced with the Keychain key does not verify against the SUPublicEDKey of the app inside the DMG; installed copies would reject the update." >&2
+  echo "Nothing was committed or pushed." >&2
+  exit 1
+fi
+echo "Sparkle signature verified against the app's SUPublicEDKey"
 
 xml_escape() {
   sed \

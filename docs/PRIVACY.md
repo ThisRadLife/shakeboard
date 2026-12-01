@@ -9,7 +9,12 @@ ShakeBoard stores its working data under `~/Library/Application Support/ShakeBoa
 - `shelf.json` contains plain file bookmarks for files placed on the shelf.
 - `Shelf/` contains copies ShakeBoard owns, such as files received through the Share Extension.
 - `Clips/` contains clipboard-history records and their local representations.
+- `pinboards.json` contains pinboard names, colors, order, and the clips on each board.
+- `clip-pins.json` is an older pin list that can remain after upgrading from Perch.
 - `stacks.json` contains paste-stack names, order, and clip references.
+- Recognized text is stored in `Clips/<id>/ocr.txt` sidecars for copied images and in `shelf-ocr.json` for shelf
+  images. Apple's Vision framework produces this text on-device. These owner-only files are kept while **Recognize
+  text in images** is on (Settings, on by default) and are deleted when it is turned off.
 - `mcp/audit.jsonl` is an owner-only (`0600`) MCP request log. It records time, verified client, tool, outcome, and
   counts, but never clipboard contents, search queries, or clip identifiers.
 
