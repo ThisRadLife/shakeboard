@@ -47,10 +47,14 @@ final class MigrationTests: XCTestCase {
 
     private func makeMigration(rename: PerchMigration.Rename? = nil,
                                hasRealData: PerchMigration.HasRealData? = nil,
+                               legacySocketProbe: @escaping (String) -> UnixSocketLivenessProbe.State =
+                                   { UnixSocketLivenessProbe.probe(path: $0) },
                                runningApplications: @escaping PerchMigration.RunningApplications = { [] },
                                uptime: @escaping () -> TimeInterval = { 0 },
                                sleep: @escaping (TimeInterval) -> Void = { _ in },
+                               terminationWait: TimeInterval = 5,
                                clock: @escaping () -> Date = { Date(timeIntervalSince1970: 1_800_000_000) },
+                               logger: @escaping (String) -> Void = { _ in },
                                resolve: @escaping (URL) -> Void = { _ in }) -> PerchMigration {
         let paths = PerchMigration.Paths(legacyData: legacyData,
                                          shakeBoardData: shakeBoardData,
@@ -62,8 +66,10 @@ final class MigrationTests: XCTestCase {
                               rename: rename ?? PerchMigration.atomicRename,
                               hasRealData: hasRealData ?? PerchMigration.hasRealData,
                               preferences: prefs,
+                              legacySocketProbe: legacySocketProbe,
                               runningApplications: runningApplications, uptime: uptime, sleep: sleep,
-                              clock: clock, logger: { _ in }, resolveDataDirectory: resolve)
+                              terminationWait: terminationWait,
+                              clock: clock, logger: logger, resolveDataDirectory: resolve)
     }
 
     private func createLegacyDirectory() throws {
@@ -639,5 +645,213 @@ final class MigrationTests: XCTestCase {
         XCTAssertFalse(second.migratedPreferences)
         XCTAssertEqual(newDefaults.string(forKey: "themeSelected"), "old theme")
         XCTAssertEqual(oldDefaults.string(forKey: "themeSelected"), "changed after first migration")
+    }
+
+    func testLiveLegacySocketIsNotRemovedAfterMigration() throws {
+        try createLegacyDirectory()
+        let mcp = legacyData.appendingPathComponent("mcp", isDirectory: true)
+        try FileManager.default.createDirectory(at: mcp, withIntermediateDirectories: true)
+        let socketURL = mcp.appendingPathComponent("perch.sock")
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        defer { if listener >= 0 { close(listener) } }
+        var address = try XCTUnwrap(UnixSocket.address(socketURL.path))
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(listener, 1), 0)
+
+        XCTAssertEqual(makeMigration().run().data, .moved)
+
+        let moved = shakeBoardData.appendingPathComponent("mcp/perch.sock")
+        var movedInfo = stat()
+        XCTAssertEqual(lstat(moved.path, &movedInfo), 0)
+        XCTAssertEqual(movedInfo.st_mode & mode_t(S_IFMT), mode_t(S_IFSOCK))
+    }
+
+    func testReplacementLegacySocketSurvivesStaleProbeRaceAndIsLogged() throws {
+        try createLegacyDirectory()
+        let mcp = legacyData.appendingPathComponent("mcp", isDirectory: true)
+        try FileManager.default.createDirectory(at: mcp, withIntermediateDirectories: true)
+        try makeUnixSocket(at: mcp.appendingPathComponent("perch.sock"))
+        var replacementInode: ino_t?
+        var logs: [String] = []
+
+        let outcome = makeMigration(
+            legacySocketProbe: { path in
+                let socket = URL(fileURLWithPath: path)
+                let displaced = socket.deletingLastPathComponent().appendingPathComponent("probed.sock")
+                XCTAssertEqual(Darwin.rename(socket.path, displaced.path), 0)
+                do {
+                    try self.makeUnixSocket(at: socket)
+                    replacementInode = try self.info(socket).st_ino
+                } catch {
+                    XCTFail("couldn't install replacement socket: \(error)")
+                }
+                return .stale
+            },
+            logger: { logs.append($0) }
+        ).run()
+
+        let replacement = shakeBoardData.appendingPathComponent("mcp/perch.sock")
+        let expectedInode = try XCTUnwrap(replacementInode)
+        XCTAssertEqual(outcome.data, .moved)
+        XCTAssertEqual(try info(replacement).st_ino, expectedInode)
+        XCTAssertTrue(logs.contains { $0.contains("perch.sock changed during its liveness probe") })
+    }
+
+    func testRealInstallLockLivesBesidePerchWithoutCreatingShakeBoardFolder() throws {
+        try createLegacyDirectory()
+        try Data("data".utf8).write(to: legacyData.appendingPathComponent("shelf.json"))
+        let lockPath = SingleInstanceLockPath.url(applicationSupportRoot: root, overrideDir: nil)
+        let lock = ProcessLock.acquire(at: lockPath)
+        guard case .acquired = lock else { return XCTFail("lock should acquire") }
+
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)),
+                       Set(["Perch", "ShakeBoard.lock"]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shakeBoardData.path))
+    }
+
+    func testHeldLockSurvivesMigrationRenameAndOldAppInPlaceFallback() throws {
+        try createLegacyDirectory()
+        try Data("data".utf8).write(to: legacyData.appendingPathComponent("shelf.json"))
+        let lockPath = SingleInstanceLockPath.url(applicationSupportRoot: root, overrideDir: nil)
+        let lock = ProcessLock.acquire(at: lockPath)
+        guard case .acquired = lock else { return XCTFail("lock should acquire") }
+        guard case .contended = ProcessLock.acquire(at: lockPath) else { return XCTFail("lock must be held before move") }
+
+        XCTAssertEqual(makeMigration().run().data, .moved)
+        guard case .contended = ProcessLock.acquire(at: lockPath) else { return XCTFail("lock must survive rename") }
+
+        try FileManager.default.removeItem(at: shakeBoardData)
+        try createLegacyDirectory()
+        try Data("data".utf8).write(to: legacyData.appendingPathComponent("shelf.json"))
+        let oldApp = PerchMigration.RunningApplication(terminate: {}, isTerminated: { false })
+        var uptime: TimeInterval = 0
+        let result = makeMigration(
+            runningApplications: { [oldApp] },
+            uptime: { uptime }, sleep: { uptime += $0 }, terminationWait: 0.1
+        ).run().data
+        XCTAssertEqual(result, .usingLegacyInPlace(.oldAppStillRunning))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shakeBoardData.path))
+        guard case .contended = ProcessLock.acquire(at: lockPath) else { return XCTFail("lock must remain held") }
+    }
+
+    func testContendedSecondCopyDoesNotChangeMigrationTree() throws {
+        try createLegacyDirectory()
+        let file = legacyData.appendingPathComponent("shelf.json")
+        try Data("data".utf8).write(to: file)
+        let beforeNames = try FileManager.default.contentsOfDirectory(atPath: root.path).sorted()
+        let beforeDate = try info(file).st_mtimespec
+        let path = SingleInstanceLockPath.url(applicationSupportRoot: root, overrideDir: nil)
+        let first = ProcessLock.acquire(at: path)
+        guard case .acquired = first else { return XCTFail("first lock") }
+        var bodyRan = false
+
+        _ = SingleInstanceLaunch.begin(
+            isRunningUnitTests: false,
+            acquire: { ProcessLock.acquire(at: path) },
+            guardedBody: {
+                bodyRan = true
+                _ = self.makeMigration().run()
+            }
+        )
+
+        XCTAssertFalse(bodyRan)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), beforeNames + ["ShakeBoard.lock"])
+        XCTAssertEqual(try info(file).st_mtimespec.tv_sec, beforeDate.tv_sec)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shakeBoardData.path))
+    }
+
+    func testTerminationPollUsesInjectedSleepAndDefaultCapIsExactlyFiveSeconds() throws {
+        try createLegacyDirectory()
+        let oldApp = PerchMigration.RunningApplication(terminate: {}, isTerminated: { false })
+        var now: TimeInterval = 0
+        var sleeps: [TimeInterval] = []
+        let migration = makeMigration(
+            runningApplications: { [oldApp] },
+            uptime: { now },
+            sleep: { interval in sleeps.append(interval); now += interval },
+            terminationWait: 0.2
+        )
+        XCTAssertEqual(makeMigration().terminationWait, 5)
+        XCTAssertEqual(migration.run().data, .usingLegacyInPlace(.oldAppStillRunning))
+        XCTAssertEqual(sleeps.reduce(0, +), 0.2, accuracy: 0.001)
+        XCTAssertEqual(now, 0.2, accuracy: 0.001)
+    }
+
+    func testRealChildExitIsObservedWithoutMainRunLoop() throws {
+        try createLegacyDirectory()
+        try Data("data".utf8).write(to: legacyData.appendingPathComponent("shelf.json"))
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["0.4"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning { _ = Darwin.kill(pid, SIGKILL) }
+            child.waitUntilExit()
+        }
+        let running = PerchMigration.RunningApplication.process(
+            pid: pid, terminate: { _ = Darwin.kill(pid, SIGTERM) }
+        )
+        let outcome = makeMigration(
+            runningApplications: { [running] },
+            uptime: { ProcessInfo.processInfo.systemUptime },
+            sleep: { Thread.sleep(forTimeInterval: $0) },
+            terminationWait: 2
+        ).run()
+
+        XCTAssertEqual(outcome.data, .moved)
+    }
+
+    func testRealChildIgnoringSIGTERMHitsShortCapAndIsKilledByExactPID() throws {
+        try createLegacyDirectory()
+        try Data("data".utf8).write(to: legacyData.appendingPathComponent("shelf.json"))
+        let child = Process()
+        let output = Pipe()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        child.arguments = ["-e", "$SIG{TERM}='IGNORE'; $|=1; print qq(READY\\n); sleep 30"]
+        child.standardOutput = output
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning { _ = Darwin.kill(pid, SIGKILL) }
+            child.waitUntilExit()
+        }
+        let ready = expectation(description: "signal handler installed")
+        let readyLock = NSLock()
+        let marker = Data("READY".utf8)
+        var outputBytes = Data()
+        var fulfilledReady = false
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            readyLock.lock()
+            outputBytes.append(chunk)
+            let shouldFulfill = !fulfilledReady && outputBytes.range(of: marker) != nil
+            if shouldFulfill { fulfilledReady = true }
+            readyLock.unlock()
+            if shouldFulfill {
+                handle.readabilityHandler = nil
+                ready.fulfill()
+            }
+        }
+        wait(for: [ready], timeout: 2)
+        let running = PerchMigration.RunningApplication.process(
+            pid: pid, terminate: { _ = Darwin.kill(pid, SIGTERM) }
+        )
+
+        let outcome = makeMigration(
+            runningApplications: { [running] },
+            uptime: { ProcessInfo.processInfo.systemUptime },
+            sleep: { Thread.sleep(forTimeInterval: $0) },
+            terminationWait: 0.5
+        ).run()
+
+        XCTAssertEqual(outcome.data, .usingLegacyInPlace(.oldAppStillRunning))
+        XCTAssertTrue(child.isRunning)
     }
 }

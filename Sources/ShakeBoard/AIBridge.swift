@@ -17,14 +17,69 @@ import Darwin
 
 // MARK: - Socket server
 
+enum UnixSocketLivenessProbe {
+    enum State: Equatable { case live, stale, missing, unknown(Int32) }
+    typealias Connect = (_ path: String) -> (result: Int32, error: Int32)
+
+    static func classify(result: Int32, error: Int32) -> State {
+        if result == 0 { return .live }
+        if error == EAGAIN || error == EWOULDBLOCK || error == EINPROGRESS { return .live }
+        switch error {
+        case ECONNREFUSED: return .stale
+        case ENOENT: return .missing
+        default: return .unknown(error)
+        }
+    }
+
+    static func probe(path: String, connect: Connect = liveConnect) -> State {
+        let outcome = connect(path)
+        return classify(result: outcome.result, error: outcome.error)
+    }
+
+    static func liveConnect(path: String) -> (result: Int32, error: Int32) {
+        guard var address = UnixSocket.address(path) else { return (-1, ENAMETOOLONG) }
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return (-1, errno) }
+        defer { close(descriptor) }
+        guard fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0,
+              fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else { return (-1, errno) }
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        let error = result == 0 ? 0 : errno
+        if result == 0 {
+            // Give an older server enough time to accept, protect its accepted descriptor and reply.
+            // One second bounds duplicate-launch delay; a silent listener is still live when it expires.
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            while true {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { break }
+                let milliseconds = Int32(max(1, min(1_000, Int(remaining * 1_000))))
+                var pending = pollfd(fd: descriptor, events: Int16(POLLIN | POLLHUP), revents: 0)
+                let ready = poll(&pending, 1, milliseconds)
+                if ready > 0 {
+                    var reply = [UInt8](repeating: 0, count: 4_096)
+                    _ = Darwin.read(descriptor, &reply, reply.count)
+                    break
+                }
+                if ready == 0 || errno != EINTR { break }
+            }
+        }
+        return (result, error)
+    }
+}
+
 final class AIBridgeServer {
     enum StartError: Error, CustomStringConvertible {
-        case pathTooLong, unsafeDir(String), occupied, socket(String)
+        case pathTooLong, unsafeDir(String), occupied, alreadyServed, socket(String)
         var description: String {
             switch self {
             case .pathTooLong: return "ShakeBoard's data folder path is too long for a local socket."
             case .unsafeDir(let why): return "ShakeBoard's AI connection folder isn't safe to use (\(why))."
             case .occupied: return "Something that isn't ShakeBoard's socket is in the way at mcp/shakeboard.sock."
+            case .alreadyServed: return "Another ShakeBoard copy is already serving the local AI connection."
             case .socket(let why): return "ShakeBoard couldn't open its local AI connection (\(why))."
             }
         }
@@ -33,19 +88,37 @@ final class AIBridgeServer {
     let dir: URL
     var socketPath: String { dir.appendingPathComponent(MCPBridge.socketName).path }
     private let validatePeer: (Int32) -> Bool
+    private let setNoSigPipe: (Int32) -> Bool
     private let handler: (MCPBridge.Request, Int32) -> MCPBridge.Response
     var onPeerRefused: () -> Void = {}       // audited (content-free) by the service
     private let work = DispatchQueue(label: "com.thisradlife.shakeboard.ai.bridge")
     private let lock = NSLock()
     private var listenFD: Int32 = -1
+    private var boundDevice: dev_t?
+    private var boundInode: ino_t?
     private var running = false
     private var active = 0
     static let maxConnections = 4
 
-    init(dir: URL, validatePeer: @escaping (Int32) -> Bool, handler: @escaping (MCPBridge.Request, Int32) -> MCPBridge.Response) {
+    init(dir: URL,
+         validatePeer: @escaping (Int32) -> Bool,
+         setNoSigPipe: @escaping (Int32) -> Bool = AIBridgeServer.liveSetNoSigPipe,
+         handler: @escaping (MCPBridge.Request, Int32) -> MCPBridge.Response) {
         self.dir = dir
         self.validatePeer = validatePeer
+        self.setNoSigPipe = setNoSigPipe
         self.handler = handler
+    }
+
+    static func liveSetNoSigPipe(_ descriptor: Int32) -> Bool {
+        var one: Int32 = 1
+        return setsockopt(
+            descriptor,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &one,
+            socklen_t(MemoryLayout<Int32>.size)
+        ) == 0
     }
 
     // Creates (or re-secures) the 0700 dir, removes a stale socket of ours, binds, 0600, listens.
@@ -69,7 +142,21 @@ final class AIBridgeServer {
         var st = stat()
         if lstat(path, &st) == 0 {
             guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() else { throw StartError.occupied }
-            unlink(path)    // a stale socket from a previous run (only one ShakeBoard runs at a time)
+            // A probe connection to an older build is rejected by its peer check and audited as
+            // peer_refused. The probe writes nothing, so that refusal is harmless.
+            switch UnixSocketLivenessProbe.probe(path: path) {
+            case .live: throw StartError.alreadyServed
+            case .stale:
+                var current = stat()
+                guard lstat(path, &current) == 0,
+                      current.st_dev == st.st_dev, current.st_ino == st.st_ino else {
+                    throw StartError.socket("the socket changed during its liveness probe")
+                }
+                guard Darwin.unlink(path) == 0 else { throw StartError.socket("unlink errno \(errno)") }
+            case .missing:
+                break
+            case .unknown(let code): throw StartError.socket("probe errno \(code)")
+            }
         }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw StartError.socket("socket") }
@@ -77,9 +164,26 @@ final class AIBridgeServer {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         guard rc == 0 else { close(fd); throw StartError.socket("bind errno \(errno)") }
+        var bound = stat()
+        guard lstat(path, &bound) == 0,
+              bound.st_mode & mode_t(S_IFMT) == mode_t(S_IFSOCK),
+              bound.st_uid == getuid() else {
+            close(fd)
+            throw StartError.socket("couldn't verify the bound socket")
+        }
         // The dir is already 0700, so nobody else can reach the socket in the instant before this chmod.
-        guard chmod(path, 0o600) == 0, listen(fd, 8) == 0 else { close(fd); unlink(path); throw StartError.socket("listen") }
-        lock.lock(); listenFD = fd; running = true; lock.unlock()
+        guard chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
+            let code = errno
+            close(fd)
+            Self.unlink(path, ifDevice: bound.st_dev, inode: bound.st_ino)
+            throw StartError.socket("listen errno \(code)")
+        }
+        lock.lock()
+        listenFD = fd
+        boundDevice = bound.st_dev
+        boundInode = bound.st_ino
+        running = true
+        lock.unlock()
         let t = Thread { [weak self] in self?.acceptLoop(fd) }
         t.name = "ShakeBoard AI bridge"
         t.start()
@@ -88,9 +192,15 @@ final class AIBridgeServer {
     func stop() {
         lock.lock()
         let fd = listenFD
-        running = false; listenFD = -1
+        let device = boundDevice
+        let inode = boundInode
+        running = false
+        listenFD = -1
+        boundDevice = nil
+        boundInode = nil
         lock.unlock()
-        if fd >= 0 { close(fd); unlink(socketPath) }
+        if fd >= 0 { close(fd) }
+        if let device, let inode { Self.unlink(socketPath, ifDevice: device, inode: inode) }
     }
     var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
 
@@ -115,7 +225,8 @@ final class AIBridgeServer {
         }
     }
 
-    private func serve(_ c: Int32) {
+    func serve(_ c: Int32) {
+        guard setNoSigPipe(c) else { return }
         UnixSocket.setTimeouts(c, seconds: 5)
         guard validatePeer(c) else {
             onPeerRefused()
@@ -128,6 +239,13 @@ final class AIBridgeServer {
             return
         }
         _ = UnixSocket.writeAll(c, handler(req, c).encode())
+    }
+
+    private static func unlink(_ path: String, ifDevice device: dev_t, inode: ino_t) {
+        var current = stat()
+        guard lstat(path, &current) == 0,
+              current.st_dev == device, current.st_ino == inode else { return }
+        _ = Darwin.unlink(path)
     }
 }
 

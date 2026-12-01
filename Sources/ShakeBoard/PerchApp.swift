@@ -1002,6 +1002,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launchedForHandoff = false
     private var alertTimer: Timer?
     private var migrationOutcome = PerchMigration.Outcome(data: .notNeeded, migratedPreferences: false)
+    private var singleInstanceLock: ProcessLock?
+    private var singleInstanceFailure: String?
+    private var isDuplicateLaunch = false
+    private var duplicateOwner: SingleInstanceRunningCopy?
+    private var duplicateURLs: [URL] = []
 
     override init() {
         injectedDefaults = nil
@@ -1020,38 +1025,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         guard !Self.isRunningUnitTests else { return }
-        // This must be the first launch action. Every data-backed service above is lazy so nothing resolves
-        // PerchPaths.base or reads a preference before the old app has been migrated (or selected in place).
-        // Dev runs use their injected folder/defaults suite and skip the migration completely.
-        if PerchPaths.overrideDir == nil {
-            let support = PerchPaths.applicationSupportRoot
-            let migration = PerchMigration(
-                paths: .init(
-                    legacyData: support.appendingPathComponent("Perch", isDirectory: true),
-                    shakeBoardData: support.appendingPathComponent("ShakeBoard", isDirectory: true),
-                    breadcrumb: support.appendingPathComponent("Perch-moved-to-ShakeBoard.txt")
-                ),
-                preferences: .live(newDefaults: defaults),
-                resolveDataDirectory: { PerchPaths.resolveBase($0) }
-            )
-            migrationOutcome = migration.run()
+        let decision = SingleInstanceLaunch.begin(
+            isRunningUnitTests: false,
+            acquire: {
+                let lockPath = SingleInstanceLockPath.url(
+                    applicationSupportRoot: PerchPaths.applicationSupportRoot,
+                    overrideDir: PerchPaths.overrideDir
+                )
+                return ProcessLock.waitForLock(
+                    tryAcquire: { ProcessLock.acquire(at: lockPath) },
+                    sleep: { Thread.sleep(forTimeInterval: $0) },
+                    now: { ProcessInfo.processInfo.systemUptime }
+                )
+            },
+            owner: {
+                let lockPath = SingleInstanceLockPath.url(
+                    applicationSupportRoot: PerchPaths.applicationSupportRoot,
+                    overrideDir: PerchPaths.overrideDir
+                )
+                return SingleInstanceOwnerDiscovery.owner(
+                    lockInfo: ProcessLock.ownerInfo(at: lockPath),
+                    bundleIdentifier: PerchID.appBundleID,
+                    process: SingleInstanceLive.process,
+                    runningCopies: SingleInstanceLive.runningCopies
+                )
+            },
+            guardedBody: {
+                // Every data-backed service above is lazy so nothing resolves PerchPaths.base or reads a
+                // preference before the lock decision and the old-app migration (or in-place selection).
+                // Dev runs use their injected folder/defaults suite and skip the migration completely.
+                if PerchPaths.overrideDir == nil {
+                    let support = PerchPaths.applicationSupportRoot
+                    let migration = PerchMigration(
+                        paths: .init(
+                            legacyData: support.appendingPathComponent("Perch", isDirectory: true),
+                            shakeBoardData: support.appendingPathComponent("ShakeBoard", isDirectory: true),
+                            breadcrumb: support.appendingPathComponent("Perch-moved-to-ShakeBoard.txt")
+                        ),
+                        preferences: .live(newDefaults: self.defaults),
+                        resolveDataDirectory: { PerchPaths.resolveBase($0) }
+                    )
+                    self.migrationOutcome = migration.run()
+                }
+                self.calibReversals = self.defaults.integer(forKey: "calibReversals")
+                self.calibSwing = CGFloat(self.defaults.double(forKey: "calibSwing"))
+                var prefs = PerchPrefs(defaults: self.defaults)
+                prefs.seedPasswordsIgnoredAppIfNeeded()
+                // Load the shelf BEFORE registering the shakeboard:// handler. A cold-launch handoff URL is
+                // delivered between will- and didFinishLaunching; ingesting into an unloaded model would
+                // save() over shelf.json with only the new item and WIPE the existing shelf.
+                self.model.load()
+                NSAppleEventManager.shared().setEventHandler(
+                    self, andSelector: #selector(handleURLEvent(_:withReply:)),
+                    forEventClass: AEEventClass(kInternetEventClass),
+                    andEventID: AEEventID(kAEGetURL))
+            }
+        )
+        switch decision {
+        case .unitTest:
+            return
+        case .acquired(let lock):
+            singleInstanceLock = lock
+        case .unguarded(let reason):
+            singleInstanceFailure = reason
+        case .duplicate(let owner):
+            isDuplicateLaunch = true
+            duplicateOwner = owner
+            NSAppleEventManager.shared().setEventHandler(
+                self, andSelector: #selector(forwardURLEvent(_:withReply:)),
+                forEventClass: AEEventClass(kInternetEventClass),
+                andEventID: AEEventID(kAEGetURL))
         }
-        calibReversals = defaults.integer(forKey: "calibReversals")
-        calibSwing = CGFloat(defaults.double(forKey: "calibSwing"))
-        var prefs = PerchPrefs(defaults: defaults)
-        prefs.seedPasswordsIgnoredAppIfNeeded()
-        // Load the shelf BEFORE registering the shakeboard:// handler. A cold-launch handoff URL is
-        // delivered between will- and didFinishLaunching; ingesting into an unloaded model would
-        // save() over shelf.json with only the new item and WIPE the existing shelf.
-        model.load()
-        NSAppleEventManager.shared().setEventHandler(
-            self, andSelector: #selector(handleURLEvent(_:withReply:)),
-            forEventClass: AEEventClass(kInternetEventClass),
-            andEventID: AEEventID(kAEGetURL))
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !Self.isRunningUnitTests else { return }
+        if isDuplicateLaunch {
+            let duplicateIsLoginLaunch = isLoginItemLaunch()
+            DuplicateLaunchCoordinator(
+                owner: duplicateOwner,
+                isLoginLaunch: { duplicateIsLoginLaunch },
+                forward: SingleInstanceLive.forward,
+                showOwner: { url, completion in SingleInstanceLive.show(url, completion: completion) },
+                terminate: { NSApp.terminate(nil) },
+                sleep: { RunLoop.current.run(until: Date(timeIntervalSinceNow: $0)) },
+                now: { ProcessInfo.processInfo.systemUptime }
+            ).finish(urls: duplicateURLs)
+            return
+        }
         healLoginItem()
         promptForAccessibilityIfNeeded()   // shake dies silently without it (esp. after an OS upgrade)
         DragImageOptimizer.clearTemp()      // discard stale drag-out JPEGs from a previous run
@@ -1405,11 +1466,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: shakeboard:// share-extension handoff
     @objc private func handleURLEvent(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
+        guard !isDuplicateLaunch else { return }
         guard let s = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
               let url = URL(string: s) else { return }
         handleShakeBoardURL(url)
     }
+    @objc private func forwardURLEvent(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
+        guard isDuplicateLaunch,
+              let value = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
+              let url = URL(string: value) else { return }
+        duplicateURLs.append(url)
+    }
     private func handleShakeBoardURL(_ url: URL) {
+        guard !isDuplicateLaunch else { return }
         guard url.scheme == PerchID.scheme, url.host == "add",
               let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let raw = comps.queryItems?.first(where: { $0.name == "dir" })?.value,
@@ -2005,7 +2074,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        guard !Self.isRunningUnitTests else { return }
+        guard !Self.isRunningUnitTests, !isDuplicateLaunch else { return }
         cancelCalibration()
         shakeLogTimer?.invalidate(); shakeLogTimer = nil
         if let motionMonitor { NSEvent.removeMonitor(motionMonitor) }
@@ -2153,7 +2222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Relaunching ShakeBoard while it runs (Spotlight, Finder, the Dock): Settings, plus a glimpse of the strip so
     // you can see where it lives. The strip is only revealed (not summoned): Settings takes the keyboard.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !Self.isRunningUnitTests else { return false }
+        guard !Self.isRunningUnitTests, !isDuplicateLaunch else { return false }
         settingsWindow.show()
         reveal()
         return false
@@ -2164,9 +2233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func greetAtLaunch() {
         let debugShow = PerchPaths.overrideDir != nil && ProcessInfo.processInfo.environment["PERCH_DEBUG_SHOW"] != nil
         defer { launchFinished = true }
-        let login = LaunchGreeting.isLoginLaunch(appleEventSaysLoginItem: LaunchGreeting.appleEventSaysLoginItem(),
-                                                 loginItemEnabled: SMAppService.mainApp.status == .enabled,
-                                                 sessionStart: LaunchGreeting.consoleLoginTime(), now: Date())
+        let login = isLoginItemLaunch()
         guard let section = LaunchGreeting.section(loginLaunch: login, handoffLaunch: launchedForHandoff,
                                                    debugShow: debugShow,
                                                    stripShortcutFailed: hotKeys?.stripFailed ?? false,
@@ -2175,6 +2242,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A forced login-item welcome needs Settings, not a second transient strip. Ordinary cold launches
         // retain their existing glimpse of the strip.
         if section == .general && !login { reveal() }
+    }
+    private func isLoginItemLaunch() -> Bool {
+        LaunchGreeting.isLoginLaunch(
+            appleEventSaysLoginItem: LaunchGreeting.appleEventSaysLoginItem(),
+            loginItemEnabled: SMAppService.mainApp.status == .enabled,
+            sessionStart: LaunchGreeting.consoleLoginTime(),
+            now: Date()
+        )
     }
     private func setLaunchAtLogin(_ on: Bool) {
         // A dev run (PERCH_DATA_DIR) must never point the real login item at a branch build.
@@ -2319,6 +2394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         i.capturePaused = PerchPrefs(defaults: defaults).capturePaused
         i.migrationFailure = migrationOutcome.legacyFailure
         i.migrationLegacyLeftBehind = migrationOutcome.legacyDataLeftBehind
+        i.singleInstanceFailure = singleInstanceFailure
         i.loginItemError = loginItemError
         let p = PerchPrefs(defaults: defaults)
         if p.aiAccessEnabled, let e = aiBridge.startError { i.aiBridgeError = e }

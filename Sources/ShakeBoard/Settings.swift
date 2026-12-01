@@ -243,6 +243,7 @@ enum SettingsAlerts {
         var capturePaused = false
         var migrationFailure: PerchMigration.Failure? = nil
         var migrationLegacyLeftBehind: URL? = nil
+        var singleInstanceFailure: String? = nil
         var loginItemError: String? = nil
         var aiBridgeError: String? = nil      // only reported while AI access is on
         var availableUpdate: String? = nil
@@ -283,6 +284,13 @@ enum SettingsAlerts {
                 id: "perch-data-left-behind",
                 section: .general,
                 text: "Found older Perch data at \(legacy.path). It was not merged into ShakeBoard."
+            ))
+        }
+        if let reason = s.singleInstanceFailure {
+            out.append(.init(
+                id: "single-instance",
+                section: .general,
+                text: "ShakeBoard could not set up its one-copy guard (\(reason)), so it is running without it. Keep only one copy of ShakeBoard open."
             ))
         }
         if let e = s.loginItemError {
