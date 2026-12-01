@@ -452,8 +452,9 @@ enum HandoffIngest {
 
 // MARK: - Chip thumbnails (real previews instead of generic file-type icons)
 
-// QuickLook renders an actual preview for images/PDFs/video and falls back to the file's icon for
-// types it can't draw, so this covers every shelf item without type-sniffing. Generation is async, so
+// QuickLook renders an actual preview for allowed images/PDFs/video and falls back to the file's icon
+// for types it can't draw. Owned remote-capable copies are filtered at the card call site and keep the
+// Workspace icon instead. Generation is async, so
 // a chip paints the Workspace icon immediately and swaps in the preview when it arrives -- the shelf
 // must never block on disk I/O while you're mid-drag. Cache is bounded FIFO, same shape as the
 // drag-out encode cache (P3-4), and keyed by path+size so the larger previews you get after resizing
@@ -463,6 +464,11 @@ enum ShelfThumbnails {
     private static var cache: [String: NSImage] = [:]
     private static var order: [String] = []
     private static var inFlight: Set<String> = []
+
+    static func usesQuickLook(for item: ShelfItem) -> Bool {
+        let ext = item.url.pathExtension.lowercased()
+        return !item.ownedCopy || !ShelfSafePreview.safeViewerExtensions.contains(ext)
+    }
 
     // The panel resizes continuously, but QuickLook must NOT be asked for a new render on every pixel --
     // that regenerates the whole row mid-drag and makes the chips shimmer. Requests snap to a few size
@@ -1686,20 +1692,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isDegraded: { [weak self] in self?.clipStore.isDegraded ?? true },
             prune: { [weak self] in self?.clipStore.prune() }
         )
-        let monitor = ClipboardMonitor(pasteboard: ClipboardWriter.pasteboard)
+        let monitor = ClipboardMonitor(pasteboard: ClipboardWriter.pasteboard, aiHiddenApps: { [weak self] in
+            guard let self else { return ClipTypes.ignoredBundleIDs }
+            return AIVisibility.hiddenApps(PerchPrefs(defaults: self.defaults))
+        })
         monitor.isEnabled = !prefs.capturePaused
         monitor.extraIgnored = { [weak self] in
             guard let self else { return [] }
             return Set(PerchPrefs(defaults: self.defaults).ignoredApps)
         }
         ClipboardWriter.monitor = monitor
-        monitor.onCapture = { [weak self] captured in
+        monitor.onCapture = { [weak self, weak monitor] captured in
             // The stack collecting when the copy was SEEN gets it, even if collecting moves while it's saved.
             let target = self?.pasteStack.collectingID
-            self?.clipStore.ingest(captured) { clip, isNew in
+            self?.clipStore.ingest(captured, onReject: { monitor?.noteIngestRejected($0) }) { clip, isNew in
                 if ClipboardMonitor.debug { NSLog("ShakeBoard clips: ingest -> \(clip.map { "\($0.kind) new=\(isNew)" } ?? "rejected")") }
                 guard let self, let clip else { return }
-                self.didCapture(clip, isNew: isNew, capturedChangeCount: captured.snapshot.changeCount, target: target)
+                self.didCapture(clip, isNew: isNew, capturedChangeCount: captured.snapshot.changeCount,
+                                target: target, hiddenFromAI: captured.hiddenFromAI)
             }
         }
         monitor.start()
@@ -2102,6 +2112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.settingsWindow.isOpen else { return }
             self.refreshSettings(full: true)
         }
+        b.audit.onFailureChanged = { [weak self] _ in self?.refreshSettings(full: false) }
         b.start()
     }
 
@@ -2130,14 +2141,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     textBytes: textBytes,
                                     loadText: { limit in textURL.flatMap { AIRecord.read($0, limit: limit) } }))
         }
+        let hiddenShelf = AIHiddenShelf(defaults: defaults)
+        if AIHiddenShelf.mayPrune(shelfLoadProblem: model.loadProblem,
+                                  recoveryHeld: recoveryHold.isHeld) {
+            hiddenShelf.prune(keeping: Set(model.items.map(\.id)))
+        }
         return AISnapshot(records: records, hiddenCount: hidden,
-                          shelfNames: p.aiIncludeShelfNames ? model.items.map { $0.url.lastPathComponent } : [],
+                          shelfNames: p.aiIncludeShelfNames
+                              ? hiddenShelf.visibleNames(model.items) : [],
                           redactContacts: p.aiRedactContacts)
     }
 
-    private func didCapture(_ clip: Clip, isNew: Bool, capturedChangeCount: Int, target: UUID?) {
+    private func didCapture(_ clip: Clip, isNew: Bool, capturedChangeCount: Int, target: UUID?,
+                            hiddenFromAI: Bool) {
         if isNew, clip.kind == .image { ocrService.enqueue(clip, priority: true) }
-        if clip.kind == .image, addImagesToShelf { ingestOwnedImage(from: clip) }
+        if clip.kind == .image, addImagesToShelf { ingestOwnedImage(from: clip, hiddenFromAI: hiddenFromAI) }
         clipboardDidCapture?(clip, capturedChangeCount, target)
     }
     // Hook for the paste stacks: the clip, the pasteboard changeCount it was read at, and the stack that was
@@ -2148,7 +2166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // delete it) and shelve it as an owned copy. Dedupes against images already on the shelf by content, rolls
     // the file back if the add doesn't land, and reveals the shelf at most once per burst of copies.
     @discardableResult
-    func ingestOwnedImage(from clip: Clip) -> Bool {
+    func ingestOwnedImage(from clip: Clip, hiddenFromAI: Bool = false) -> Bool {
         let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         var landedAny = false
         for (i, src) in clipStore.imageURLs(for: clip).enumerated() {   // multi-image copies shelve each image
@@ -2156,6 +2174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let existing = ownedShelfItem(matching: data) {
                 model.add([existing.url], owned: true)   // already there: make it the newest, don't duplicate
                 ocrService.reuseOCR(from: clip, imageIndex: i, for: existing)
+                if hiddenFromAI { AIHiddenShelf(defaults: defaults).hide(existing.id) }
                 landedAny = true
                 continue
             }
@@ -2172,6 +2191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if let added = model.items.first(where: { $0.url.standardizedFileURL == dest.standardizedFileURL }) {
                 ocrService.reuseOCR(from: clip, imageIndex: i, for: added)
+                if hiddenFromAI { AIHiddenShelf(defaults: defaults).hide(added.id) }
             }
             landedAny = true
         }
@@ -2280,6 +2300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.accessibilityTrusted = { AXIsProcessTrusted() }
         a.pasteboardAccessStatus = { PasteboardAccessStatus.current() }
         a.openAccessibility = { [weak self] in self?.openAccessibilitySettings() }
+        a.openPasteboardSettings = { SystemSettingsLink.open(.pasteboard) }
         a.stackShortcut = { [weak self] in self?.hotKeys?.stackShortcut }
         a.setStackShortcut = { [weak self] combo in
             guard let self, let keys = self.hotKeys else { return false }
@@ -2392,12 +2413,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case nil: break
         }
         i.capturePaused = PerchPrefs(defaults: defaults).capturePaused
+        i.captureWarnings = clipMonitor?.captureWarnings() ?? []
         i.migrationFailure = migrationOutcome.legacyFailure
         i.migrationLegacyLeftBehind = migrationOutcome.legacyDataLeftBehind
         i.singleInstanceFailure = singleInstanceFailure
         i.loginItemError = loginItemError
         let p = PerchPrefs(defaults: defaults)
-        if p.aiAccessEnabled, let e = aiBridge.startError { i.aiBridgeError = e }
+        if p.aiAccessEnabled {
+            if let e = aiBridge.startError { i.aiBridgeError = e }
+            i.aiAuditWriteFailing = aiBridge.auditWriteFailing
+        }
         return i
     }
     func refreshSettings(full: Bool) {

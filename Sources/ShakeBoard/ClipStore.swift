@@ -239,6 +239,7 @@ struct ClipStoreFileOperations {
 
 @MainActor
 final class ClipStore: ObservableObject {
+    enum IngestRejectReason: Equatable { case imageTooLarge, other }
     typealias FileOperations = ClipStoreFileOperations
     @Published private(set) var clips: [Clip] = []          // most recently used first
     @Published private(set) var lastSaveFailed = false
@@ -256,6 +257,7 @@ final class ClipStore: ObservableObject {
     private let io = DispatchQueue(label: "com.thisradlife.shakeboard.clips.io")
     private let fm = FileManager.default
     private let fileOperations: FileOperations
+    private let hideFromAI: @MainActor (UUID) -> Void
     // Clear History may recover a failed quarantine, but it must not act on an empty in-memory view when
     // load never obtained an authoritative index. Only a new load may clear this fail-closed state.
     private(set) var clearBlockedByUnavailableIndex = false
@@ -284,11 +286,13 @@ final class ClipStore: ObservableObject {
     }
 
     init(baseDir: URL = PerchPaths.base, clock: @escaping () -> Date = Date.init,
-         fileOperations: FileOperations = .live) {
+         fileOperations: FileOperations = .live,
+         hideFromAI: @escaping @MainActor (UUID) -> Void = { AIHiddenClips.shared.hide($0) }) {
         self.baseDir = baseDir
         self.dir = baseDir.appendingPathComponent("Clips", isDirectory: true)
         self.clock = clock
         self.fileOperations = fileOperations
+        self.hideFromAI = hideFromAI
     }
 
     private var indexURL: URL { dir.appendingPathComponent("clips.json") }
@@ -502,12 +506,17 @@ final class ClipStore: ObservableObject {
     // clip was deleted while it was being made (a transform must not bring deleted content back); without
     // it a missing source just leaves derivedFrom nil (an Edit draft is text the user typed).
     func ingest(_ cap: CapturedClipboard, derivedFrom: UUID? = nil, requireSource: Bool = false,
+                onReject: ((IngestRejectReason) -> Void)? = nil,
                 completion: @escaping (Clip?, _ isNew: Bool) -> Void) {
         guard !isDegraded else { completion(nil, false); return }
         let gen = generation
         io.async { [dir] in
             guard let norm = ClipNormalizer.normalize(cap.snapshot) else {
-                DispatchQueue.main.async { completion(nil, false) }
+                let reason = Self.rejectionReason(for: cap.snapshot)
+                DispatchQueue.main.async {
+                    onReject?(reason)
+                    completion(nil, false)
+                }
                 return
             }
             DispatchQueue.main.async {
@@ -519,6 +528,7 @@ final class ClipStore: ObservableObject {
                         var c = self.clips.remove(at: idx)
                         c.lastUsedAt = cap.capturedAt
                         self.clips.insert(c, at: 0)
+                        if cap.hiddenFromAI { self.hideFromAI(c.id) }
                         self.saveIndex()
                         completion(c, false)
                         return
@@ -542,6 +552,7 @@ final class ClipStore: ObservableObject {
                                     var existing = self.clips.remove(at: idx)
                                     existing.lastUsedAt = cap.capturedAt
                                     self.clips.insert(existing, at: 0)
+                                    if cap.hiddenFromAI { self.hideFromAI(existing.id) }
                                     self.saveIndex()
                                     let d = self.payloadDir(id)
                                     self.io.async { try? FileManager.default.removeItem(at: d) }
@@ -555,6 +566,7 @@ final class ClipStore: ObservableObject {
                                                 pixelWidth: norm.pixelWidth, pixelHeight: norm.pixelHeight,
                                                 derivedFrom: sourceGone ? nil : derivedFrom)
                                 self.clips.insert(clip, at: 0)
+                                if cap.hiddenFromAI { self.hideFromAI(clip.id) }
                                 // A transform of the oldest clip at the limit must not push out its own
                                 // source ("the original is unchanged"); normal retention applies later.
                                 _ = self.evict(protecting: clip.derivedFrom.map { [$0] } ?? [])
@@ -566,6 +578,20 @@ final class ClipStore: ObservableObject {
                 }
             }
         }
+    }
+
+    nonisolated private static func rejectionReason(for snapshot: RawSnapshot) -> IngestRejectReason {
+        // Called only after normalization found no clip. A retained valid representation therefore
+        // keeps its normal success path even when a sibling image representation exceeded the read cap.
+        let imageTypes: Set<String> = [ClipTypes.png, ClipTypes.tiff]
+        if !snapshot.droppedForSize.isDisjoint(with: imageTypes) { return .imageTooLarge }
+        for reps in snapshot.items {
+            for rep in reps where rep.type == ClipTypes.png || rep.type == ClipTypes.tiff {
+                guard let size = ClipNormalizer.pixelSize(rep.data) else { continue }
+                if !ClipNormalizer.withinPixelCap(size) { return .imageTooLarge }
+            }
+        }
+        return .other
     }
 
     // Write every rep into a staging dir, fsync-equivalent via atomic writes, then rename into place.

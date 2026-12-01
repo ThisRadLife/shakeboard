@@ -37,23 +37,50 @@ extension PerchPrefs {
     }
     // Consent per verified invoker key (AIInvoker.key): true = allowed, false = denied. Absent = never asked.
     var aiClients: [String: Bool] {
-        get {
-            let raw = defaults.dictionary(forKey: "aiClients") ?? [:]
+        get { readAIClientPrefs("aiClients") { $0 as? Bool } }
+        set {
             var out: [String: Bool] = [:]
-            for (k, v) in raw { if let b = v as? Bool, AIClientID.isValidKey(k) { out[k] = b } }
-            return out
+            for (k, v) in newValue {
+                guard let canonical = AIClientID.canonicalKey(k) else { continue }
+                out[canonical] = v
+            }
+            defaults.set(out, forKey: "aiClients")
         }
-        set { defaults.set(newValue.filter { AIClientID.isValidKey($0.key) }, forKey: "aiClients") }
     }
     // Display labels for consent keys ("Claude Code -- claude (com.anthropic.claude-code, team ...)").
     var aiClientLabels: [String: String] {
         get {
-            let raw = defaults.dictionary(forKey: "aiClientLabels") ?? [:]
-            var out: [String: String] = [:]
-            for (k, v) in raw { if let s = v as? String, AIClientID.isValidKey(k) { out[k] = String(s.prefix(200)) } }
-            return out
+            readAIClientPrefs("aiClientLabels") { raw in
+                (raw as? String).map { AIDisplayText.sanitized($0) }
+            }
         }
-        set { defaults.set(newValue.filter { AIClientID.isValidKey($0.key) }.mapValues { String($0.prefix(200)) }, forKey: "aiClientLabels") }
+        set {
+            var out: [String: String] = [:]
+            for (k, v) in newValue {
+                guard let canonical = AIClientID.canonicalKey(k) else { continue }
+                out[canonical] = AIDisplayText.sanitized(v)
+            }
+            defaults.set(out, forKey: "aiClientLabels")
+        }
+    }
+
+    private func readAIClientPrefs<Value>(_ key: String, parse: (Any) -> Value?) -> [String: Value] {
+        // Keep stored keys in Foundation until each spelling can be inspected. A Swift String
+        // dictionary considers canonically equivalent spellings to be the same key.
+        guard let raw = defaults.object(forKey: key) as? NSDictionary else { return [:] }
+        var entries: [String: (value: Value?, exact: Bool)] = [:]
+        raw.enumerateKeysAndObjects { rawKey, rawValue, _ in
+            guard let k = rawKey as? String, let canonical = AIClientID.canonicalKey(k),
+                  let value = parse(rawValue) else { return }
+            let exact = canonical.utf8.elementsEqual(k.utf8)
+            if exact || entries[canonical] == nil {
+                entries[canonical] = (value, exact)
+            } else if entries[canonical]?.exact == false {
+                // Without an exact NFC entry, competing legacy spellings are ambiguous.
+                entries[canonical] = (nil, false)
+            }
+        }
+        return entries.compactMapValues { $0.value }
     }
 }
 
@@ -133,9 +160,49 @@ enum AIClientID {
         let kept = String(lowered.filter { ok.contains($0) }.prefix(64))
         return kept.isEmpty ? "unknown" : kept
     }
-    // Consent keys come from AIInvoker ("team:...:..." / "path:/..."): printable ASCII, bounded.
+    // Consent keys come from AIInvoker ("team:...:..." / "path:/..."): printable Unicode, bounded.
     static func isValidKey(_ k: String) -> Bool {
-        !k.isEmpty && k.utf8.count <= 1024 && k.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value < 0x7F }
+        canonicalKey(k) != nil
+    }
+    static func canonicalKey(_ k: String) -> String? {
+        guard !containsUnsafeInvisible(k) else { return nil }
+        // Foundation can truncate long runs of combining marks during NFC normalization.
+        guard hasBoundedCombiningRuns(k) else { return nil }
+        let canonical = k.precomposedStringWithCanonicalMapping
+        // The result must also pass the input bound when read back from prefs.
+        guard !canonical.isEmpty, canonical.utf8.count <= 1024,
+              !containsUnsafeInvisible(canonical),
+              hasBoundedCombiningRuns(canonical),
+              canonical.utf8.elementsEqual(canonical.precomposedStringWithCanonicalMapping.utf8) else { return nil }
+        for scalar in canonical.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .surrogate, .privateUse, .unassigned:
+                return nil
+            case .spaceSeparator where scalar.value != 0x20:
+                return nil
+            default:
+                continue
+            }
+        }
+        return canonical
+    }
+    private static func containsUnsafeInvisible(_ text: String) -> Bool {
+        text.unicodeScalars.contains {
+            $0.properties.isDefaultIgnorableCodePoint || $0.value == 0x2800
+        }
+    }
+    private static func hasBoundedCombiningRuns(_ key: String) -> Bool {
+        var combiningRun = 0
+        for scalar in key.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark:
+                combiningRun += 1
+                guard combiningRun <= 8 else { return false }
+            default:
+                combiningRun = 0
+            }
+        }
+        return true
     }
     static func displayName(_ id: String) -> String {
         if id == "unverified-process" { return "Refused process" }
@@ -174,39 +241,98 @@ struct AIAuditEntry: Codable, Equatable, Identifiable {
     var bytes: Int = 0
 }
 
+struct AIAuditFileOperations {
+    var append: (_ line: Data, _ url: URL) -> Bool
+    var trim: (_ url: URL, _ maxLines: Int) -> Bool
+    var clear: (_ url: URL) -> Bool
+
+    static let system = AIAuditFileOperations(
+        append: { line, url in
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: url.path),
+               !fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) {
+                return false
+            }
+            let handle: FileHandle
+            do { handle = try FileHandle(forWritingTo: url) }
+            catch { return false }
+            var succeeded = true
+            do {
+                _ = try handle.seekToEnd()
+                try handle.write(contentsOf: line)
+            } catch {
+                succeeded = false
+            }
+            do { try handle.close() }
+            catch { succeeded = false }
+            return succeeded
+        },
+        trim: { url, maxLines in
+            do {
+                let data = try Data(contentsOf: url)
+                let lines = data.split(separator: 0x0A)
+                guard lines.count > maxLines else { return true }
+                var out = Data()
+                for line in lines.suffix(maxLines / 2) {
+                    out.append(contentsOf: line)
+                    out.append(0x0A)
+                }
+                try out.write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                return true
+            } catch {
+                return false
+            }
+        },
+        clear: { url in
+            guard FileManager.default.fileExists(atPath: url.path) else { return true }
+            do {
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch {
+                return false
+            }
+        }
+    )
+}
+
 final class AIAuditLog {
     let url: URL
     static let maxLines = 1000
     private let queue = DispatchQueue(label: "com.thisradlife.shakeboard.ai.audit")
+    private let fileOperations: AIAuditFileOperations
+    private let stateLock = NSLock()
+    private var failure = false
+    private var failureChanged: ((Bool) -> Void)?
     private static let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.sortedKeys]; return e }()
     private static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
 
-    init(dir: URL) { url = dir.appendingPathComponent("audit.jsonl") }
+    var appendFailed: Bool { locked { failure } }
+    var onFailureChanged: ((Bool) -> Void)? {
+        get { locked { failureChanged } }
+        set { locked { failureChanged = newValue } }
+    }
+
+    init(dir: URL, fileOperations: AIAuditFileOperations = .system) {
+        url = dir.appendingPathComponent("audit.jsonl")
+        self.fileOperations = fileOperations
+    }
 
     func append(_ e: AIAuditEntry) {
-        queue.async { [url] in
-            guard var line = try? Self.encoder.encode(e) else { return }
-            line.append(0x0A)
-            let fm = FileManager.default
-            if !fm.fileExists(atPath: url.path) {
-                fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        queue.async { [self] in
+            let entry = AIAuditEntry(time: e.time, client: AIDisplayText.sanitized(e.client), tool: e.tool,
+                                     outcome: e.outcome, items: e.items, redactions: e.redactions, bytes: e.bytes)
+            guard var line = try? Self.encoder.encode(entry) else {
+                setFailed(true)
+                return
             }
-            guard let h = try? FileHandle(forWritingTo: url) else { return }
-            h.seekToEndOfFile(); h.write(line); try? h.close()
-            Self.trimIfNeeded(url)
+            line.append(0x0A)
+            let appended = fileOperations.append(line, url)
+            let trimmed = appended && fileOperations.trim(url, Self.maxLines)
+            setFailed(!(appended && trimmed))
         }
     }
     func flush() { queue.sync {} }
-
-    private static func trimIfNeeded(_ url: URL) {
-        guard let d = try? Data(contentsOf: url) else { return }
-        let lines = d.split(separator: 0x0A)
-        guard lines.count > maxLines else { return }
-        var out = Data()
-        for l in lines.suffix(maxLines / 2) { out.append(contentsOf: l); out.append(0x0A) }
-        try? out.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
 
     // Newest first.
     func load(limit: Int = 200) -> [AIAuditEntry] {
@@ -215,7 +341,23 @@ final class AIAuditLog {
             return d.split(separator: 0x0A).suffix(limit).reversed().compactMap { try? Self.decoder.decode(AIAuditEntry.self, from: Data($0)) }
         }
     }
-    func clear() { queue.sync { try? FileManager.default.removeItem(at: url) } }
+    func clear() { queue.sync { _ = fileOperations.clear(url) } }
+
+    private func setFailed(_ value: Bool) {
+        let callback: ((Bool) -> Void)? = locked {
+            guard failure != value else { return nil }
+            failure = value
+            return failureChanged
+        }
+        guard let callback else { return }
+        DispatchQueue.main.async { callback(value) }
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
 }
 
 // MARK: - Gate

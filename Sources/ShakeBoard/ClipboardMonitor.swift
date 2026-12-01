@@ -28,12 +28,35 @@ struct RawSnapshot: Equatable {
     let changeCount: Int
     let allTypes: Set<String>      // every type present on the pasteboard (for marker checks)
     let items: [[RawRep]]          // ordered items, each with its ordered allow-listed reps
+    let droppedForSize: Set<String>
+
+    init(changeCount: Int, allTypes: Set<String>, items: [[RawRep]], droppedForSize: Set<String> = []) {
+        self.changeCount = changeCount
+        self.allTypes = allTypes
+        self.items = items
+        self.droppedForSize = droppedForSize
+    }
+}
+
+struct ClipReadLimits: Equatable {
+    let defaultRepBytes: Int
+    let imageRepBytes: Int
+    let maxSnapshotBytes: Int
+
+    static let production = ClipReadLimits(defaultRepBytes: ClipLimits.maxRepBytes,
+                                           imageRepBytes: ClipLimits.maxImageRepBytes,
+                                           maxSnapshotBytes: ClipLimits.maxSnapshotBytes)
+
+    func repCap(for type: String) -> Int {
+        type == ClipTypes.png || type == ClipTypes.tiff ? imageRepBytes : defaultRepBytes
+    }
 }
 
 protocol PasteboardAccess: AnyObject {
     var changeCount: Int { get }
-    // Read only `allowed` types, at most `maxItems` items, skipping any single rep over `maxRepBytes`.
-    func readSnapshot(allowed: [String], maxItems: Int, maxRepBytes: Int) -> RawSnapshot
+    var accessStatus: PasteboardAccessStatus { get }
+    // Read only `allowed` types, at most `maxItems` items, applying the injected read limits.
+    func readSnapshot(allowed: [String], maxItems: Int, limits: ClipReadLimits) -> RawSnapshot
     // Replace the pasteboard contents with `items` (each an ordered list of reps). Returns the new
     // changeCount so callers can later tell whether the pasteboard is still theirs.
     @discardableResult func write(_ items: [[RawRep]]) -> Int
@@ -44,28 +67,52 @@ protocol PasteboardAccess: AnyObject {
     func readAll(maxItems: Int, maxRepBytes: Int, maxTotalBytes: Int) -> [[RawRep]]
 }
 
+extension PasteboardAccess {
+    var accessStatus: PasteboardAccessStatus { .notRequested }
+}
+
 final class SystemPasteboard: PasteboardAccess {
     private let pb: NSPasteboard
     init(_ pb: NSPasteboard = .general) { self.pb = pb }
 
     var changeCount: Int { pb.changeCount }
     var types: Set<String> { Set((pb.types ?? []).map(\.rawValue)) }
+    var accessStatus: PasteboardAccessStatus {
+        guard #available(macOS 15.4, *) else { return .checkInSystemSettings }
+        switch pb.accessBehavior {
+        case .default: return .notRequested
+        case .ask: return .ask
+        case .alwaysAllow: return .alwaysAllow
+        case .alwaysDeny: return .alwaysDeny
+        @unknown default: return .checkInSystemSettings
+        }
+    }
 
-    func readSnapshot(allowed: [String], maxItems: Int, maxRepBytes: Int) -> RawSnapshot {
+    func readSnapshot(allowed: [String], maxItems: Int, limits: ClipReadLimits) -> RawSnapshot {
         let count = pb.changeCount
         let all = types
         var items: [[RawRep]] = []
+        var total = 0
+        var droppedForSize: Set<String> = []
         for item in (pb.pasteboardItems ?? []).prefix(maxItems) {
             var reps: [RawRep] = []
             let present = Set(item.types.map(\.rawValue))
             for t in allowed where present.contains(t) {
+                if t == ClipTypes.tiff, reps.contains(where: { $0.type == ClipTypes.png }) { continue }
                 guard let d = item.data(forType: NSPasteboard.PasteboardType(t)) else { continue }
-                guard d.count <= maxRepBytes else { continue }   // oversized rep -- drop it, keep the rest
+                let cap = limits.repCap(for: t)
+                guard d.count <= cap, total <= limits.maxSnapshotBytes,
+                      d.count <= limits.maxSnapshotBytes - total else {
+                    droppedForSize.insert(t)
+                    continue
+                }
+                total += d.count
                 reps.append(RawRep(type: t, data: d))            // Data is a value copy: no lazy owner
             }
             if !reps.isEmpty { items.append(reps) }
         }
-        return RawSnapshot(changeCount: count, allTypes: all, items: items)
+        return RawSnapshot(changeCount: count, allTypes: all, items: items,
+                           droppedForSize: droppedForSize)
     }
 
     func readAll(maxItems: Int, maxRepBytes: Int, maxTotalBytes: Int) -> [[RawRep]] {
@@ -137,6 +184,8 @@ enum ClipTypes {
 enum ClipLimits {
     static let maxItemsPerClip = 20
     static let maxRepBytes = 20 * 1024 * 1024          // a single representation (any type)
+    static let maxImageRepBytes = 64 * 1024 * 1024     // PNG / TIFF read cap
+    static let maxSnapshotBytes = 128 * 1024 * 1024    // all kept representations in one snapshot
     static let maxTextBytes = 1 * 1024 * 1024          // plain text
     static let maxRichTextBytes = 2 * 1024 * 1024      // RTF / HTML
     static var maxImagePixels = 50_000_000             // decoded size guard (~200 MB RGBA); var for tests
@@ -168,6 +217,18 @@ struct CapturedClipboard {
     let sourceBundleID: String?
     let sourceAppName: String?
     let capturedAt: Date
+    let recentlyActiveBundleIDs: Set<String>
+    let hiddenFromAI: Bool
+
+    init(snapshot: RawSnapshot, sourceBundleID: String?, sourceAppName: String?, capturedAt: Date,
+         recentlyActiveBundleIDs: Set<String> = [], hiddenFromAI: Bool = false) {
+        self.snapshot = snapshot
+        self.sourceBundleID = sourceBundleID
+        self.sourceAppName = sourceAppName
+        self.capturedAt = capturedAt
+        self.recentlyActiveBundleIDs = recentlyActiveBundleIDs
+        self.hiddenFromAI = hiddenFromAI
+    }
 }
 
 @MainActor
@@ -176,9 +237,14 @@ final class ClipboardMonitor {
     private let secureInput: () -> Bool
     private let frontmost: () -> (bundleID: String?, name: String?)
     private let clock: () -> Date
+    private let readLimits: ClipReadLimits
+    private let aiHiddenApps: () -> Set<String>
+    private var health = CaptureHealth()
     private var lastCount: Int
     private var timer: Timer?
-    var isEnabled = true
+    var isEnabled = true {
+        didSet { health.setEnabled(isEnabled) }
+    }
     // Apps the user added in Settings > Clipboard, skipped on top of the built-in password managers.
     var extraIgnored: () -> Set<String> = { [] }
     // Apps that were frontmost at some point since the last poll (fed by deactivation). A copy is attributed
@@ -195,11 +261,15 @@ final class ClipboardMonitor {
              let app = NSWorkspace.shared.frontmostApplication
              return (app?.bundleIdentifier, app?.localizedName)
          },
-         clock: @escaping () -> Date = Date.init) {
+         clock: @escaping () -> Date = Date.init,
+         readLimits: ClipReadLimits = .production,
+         aiHiddenApps: @escaping () -> Set<String> = { ClipTypes.ignoredBundleIDs }) {
         self.pasteboard = pasteboard
         self.secureInput = secureInput
         self.frontmost = frontmost
         self.clock = clock
+        self.readLimits = readLimits
+        self.aiHiddenApps = aiHiddenApps
         // Start from the CURRENT count: whatever is on the clipboard at launch was copied before ShakeBoard
         // was watching and is not a new copy.
         self.lastCount = pasteboard.changeCount
@@ -229,6 +299,14 @@ final class ClipboardMonitor {
     // True when the user copied something the poll hasn't read yet.
     var hasUnseenChange: Bool { pasteboard.changeCount != lastCount }
 
+    func captureWarnings() -> [CaptureHealth.Warning] {
+        health.warnings(at: clock(), accessStatus: pasteboard.accessStatus, isEnabled: isEnabled)
+    }
+
+    func noteIngestRejected(_ reason: ClipStore.IngestRejectReason) {
+        if reason == .imageTooLarge { health.record(.oversizeImageDropped, at: clock()) }
+    }
+
     static let debug = ProcessInfo.processInfo.environment["PERCH_DEBUG_CLIPS"] != nil
     private(set) var lastSkip: ClipSkipReason? {
         didSet { if Self.debug, let lastSkip { NSLog("ShakeBoard clips: skipped (\(lastSkip))") } }
@@ -245,33 +323,58 @@ final class ClipboardMonitor {
         guard isEnabled else { lastSkip = .disabled; return }
         let front = frontmost()
         let ignored = ClipTypes.ignoredBundleIDs.union(extraIgnored())
-        if !recentlyActive.isDisjoint(with: ignored) { lastSkip = .ignoredApp; return }
+        if !recentlyActive.isDisjoint(with: ignored) {
+            lastSkip = .ignoredApp
+            health.record(.neutralRead, at: clock())
+            return
+        }
         if let reason = ClipFilter.skipReason(types: pasteboard.types, bundleID: front.bundleID,
                                               secureInput: secureInput(), ignored: ignored) {
             lastSkip = reason
+            if reason == .secureInput,
+               !pasteboard.types.isDisjoint(with: Set(ClipTypes.allowed)) {
+                health.record(.secureInputBlocked, at: clock())
+            } else {
+                health.record(.neutralRead, at: clock())
+            }
             return
         }
         let snap = pasteboard.readSnapshot(allowed: ClipTypes.allowed,
                                            maxItems: ClipLimits.maxItemsPerClip,
-                                           maxRepBytes: ClipLimits.maxRepBytes)
+                                           limits: readLimits)
         // Re-check: if the pasteboard changed while we read, this snapshot may mix two copies. Drop it;
         // the next tick sees the newer count and reads it cleanly.
         guard pasteboard.changeCount == snap.changeCount, snap.changeCount == count else {
             lastSkip = .unstable
             lastCount = -1   // force the next tick to re-read
             activeSinceTick.formUnion(recentlyActive)   // ...still attributing it to every app seen since
+            health.record(.unstableRead, at: clock())
             return
         }
         // Markers can appear on the snapshot even if the first types check raced; check again.
         if let reason = ClipFilter.skipReason(types: snap.allTypes, bundleID: front.bundleID,
                                               secureInput: false, ignored: ignored) {
             lastSkip = reason
+            health.record(.neutralRead, at: clock())
             return
         }
-        guard !snap.items.isEmpty else { lastSkip = .empty; return }
+        guard !snap.items.isEmpty else {
+            lastSkip = .empty
+            let imageTypes: Set<String> = [ClipTypes.png, ClipTypes.tiff]
+            health.record(snap.droppedForSize.isDisjoint(with: imageTypes)
+                          ? .neutralRead : .oversizeImageDropped, at: clock())
+            return
+        }
         lastSkip = nil
-        onCapture?(CapturedClipboard(snapshot: snap, sourceBundleID: front.bundleID,
-                                     sourceAppName: front.name, capturedAt: clock()))
+        let hiddenApps = aiHiddenApps()
+        let hiddenFromAI = front.bundleID.map(hiddenApps.contains) == true
+            || !recentlyActive.isDisjoint(with: hiddenApps)
+        let captured = CapturedClipboard(snapshot: snap, sourceBundleID: front.bundleID,
+                                         sourceAppName: front.name, capturedAt: clock(),
+                                         recentlyActiveBundleIDs: recentlyActive,
+                                         hiddenFromAI: hiddenFromAI)
+        health.record(.captured, at: captured.capturedAt)
+        onCapture?(captured)
     }
 }
 

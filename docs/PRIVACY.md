@@ -29,12 +29,28 @@ You can pause clipboard history and configure count- and age-based retention in 
 stored clips that are not still needed by a pin or paste stack. Shelf files and owned Share Extension copies are
 managed separately.
 
+When ShakeBoard cannot save copies because pasteboard access is denied, Secure Input stays on, the clipboard keeps changing, or an image is too large, Settings shows a notice and the strip's gear lights without showing what was copied.
+
+## Previews
+
+Space previews of copied text, code, HTML, RTF, and link cards are drawn by ShakeBoard, so copied text and rich text never reach Quick Look. RTF previews keep their formatting but never load remote resources or attachments. Copied images reach Quick Look only after ShakeBoard verifies an ordinary raster image; otherwise it shows "Preview unavailable."
+
+Finder files and files you place on the Shelf use Quick Look like Finder. On macOS 27.3, previewing `.html`, `.svg`, `.webarchive`, and `.webloc` files could load remote content; `.txt`, `.md`, `.rtf`, `.eml`, `.xml`, `.csv`, `.json`, and `.url` did not. ShakeBoard-owned Share Extension copies in `Shelf/` use its own viewer for remote-capable types, and their Shelf cards use generic Finder icons without invoking the system thumbnailer. Bookmarked originals and every other owned file keep system Quick Look thumbnails; earlier testing observed no thumbnail request.
+
+## Recovery and lock files
+
+`~/Library/Application Support/ShakeBoard/recovery-hold.json` is owner-only and records the names of set-aside recovery files, plus marker version and creation time. It contains no clipboard content and is removed when you choose Resume Normal Retention.
+
+`~/Library/Application Support/ShakeBoard.lock` is an owner-only sibling of the data folder and records a process ID and app path for diagnosis. It contains no clipboard content. The file may remain, but its system lock is released automatically when ShakeBoard exits. Dev data folders use `.shakeboard.lock` inside that folder instead.
+
 ## MCP bridge
 
 AI access is off by default. When enabled, the bundled `shakeboard-mcp` helper communicates with the running app over a
 local, owner-only Unix socket; it does not open a network port. Each verified client requires consent. Returned text
 is filtered by best-effort redaction, and requests are audit-logged without content. Shelf file contents are never
 served, and shelf names are excluded unless explicitly enabled.
+
+If ShakeBoard cannot write the request log, Settings > Privacy & AI shows a warning and requests are still answered.
 
 ## Network access
 

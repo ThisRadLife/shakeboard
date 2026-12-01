@@ -276,6 +276,12 @@ struct AIInvoker: Equatable {
     let label: String     // shown in the consent panel and Settings
     var name: String = "" // short verified name for the panel headline and the audit log
 
+    init(key: String, label: String, name: String = "") {
+        self.key = AIClientID.canonicalKey(key) ?? ""
+        self.label = AIDisplayText.sanitized(label, maxLength: 300)
+        self.name = name.isEmpty ? "" : AIDisplayText.sanitized(name, maxLength: 100)
+    }
+
     // Only the system's own shells (SIP-protected paths) are skipped -- never "anything named zsh".
     static let shells: Set<String> = ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/ksh", "/bin/tcsh",
                                       "/bin/csh", "/usr/bin/env", "/usr/bin/login"]
@@ -310,6 +316,59 @@ struct AIInvoker: Equatable {
     }
 }
 
+enum AIDisplayText {
+    static let placeholder = "[not available]"
+
+    static func sanitized(_ text: String, maxLength: Int = 200) -> String {
+        var output = ""
+        var lastWasSpace = false
+        for scalar in text.unicodeScalars {
+            guard !isUnsafeInvisible(scalar) else { continue }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .surrogate, .privateUse, .unassigned:
+                continue
+            default:
+                break
+            }
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !lastWasSpace {
+                    output.append(" ")
+                    lastWasSpace = true
+                }
+            } else {
+                output.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            }
+        }
+        var canonical = ""
+        for scalar in output.precomposedStringWithCanonicalMapping.unicodeScalars
+            where !isUnsafeInvisible(scalar) {
+            canonical.unicodeScalars.append(scalar)
+        }
+        canonical = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bounded = String(canonical.prefix(max(1, maxLength)))
+        return bounded.isEmpty ? String(placeholder.prefix(max(1, maxLength))) : bounded
+    }
+
+    private static func isUnsafeInvisible(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isDefaultIgnorableCodePoint || scalar.value == 0x2800
+    }
+}
+
+struct AIConsentStrings: Equatable {
+    let name: String
+    let detail: String
+    let reported: String
+
+    static func sanitized(name: String, detail: String, reported: String) -> AIConsentStrings {
+        AIConsentStrings(
+            name: AIDisplayText.sanitized(name, maxLength: 100),
+            detail: AIDisplayText.sanitized(detail, maxLength: 300),
+            reported: AIDisplayText.sanitized(reported, maxLength: 100)
+        )
+    }
+}
+
 // MARK: - Service (gate + run + audit)
 
 @MainActor
@@ -331,9 +390,9 @@ final class AIBridgeService {
     var validatePeer: (Int32) -> Bool = AIPeerCheck.validate
     var clock: () -> Date = Date.init
 
-    init(baseDir: URL = PerchPaths.base) {
+    init(baseDir: URL = PerchPaths.base, audit: AIAuditLog? = nil) {
         dir = MCPBridge.socketDir(base: baseDir)
-        audit = AIAuditLog(dir: dir)
+        self.audit = audit ?? AIAuditLog(dir: dir)
     }
 
     func start() {
@@ -358,6 +417,7 @@ final class AIBridgeService {
     }
     func stop() { server?.stop(); server = nil }
     var isListening: Bool { server?.isRunning ?? false }
+    var auditWriteFailing: Bool { audit.appendFailed }
     nonisolated(unsafe) private var peerValidator: (Int32) -> Bool = AIPeerCheck.validate
 
     private enum Prep { case respond(MCPBridge.Response, AIAuditEntry); case run(AISnapshot, String) }
@@ -379,11 +439,16 @@ final class AIBridgeService {
     }
 
     private func prepare(_ req: MCPBridge.Request, invoker: AIInvoker?) -> Prep {
-        let reported = AIClientID.normalize(req.client)
+        let reported = AIDisplayText.sanitized(AIClientID.normalize(req.client), maxLength: 100)
+        let canonicalKey = invoker.flatMap { AIClientID.canonicalKey($0.key) }
+        let identifiedInvoker = canonicalKey == nil ? nil : invoker
         // Headline + audit use the VERIFIED launcher; the self-reported MCP client name is only a fallback label.
         // Audit identity is never the caller's own claim: an unidentified launcher is logged as such.
-        let client = invoker.map { $0.name.isEmpty ? "unnamed-launcher" : $0.name } ?? "unidentified"
-        let name = invoker.map { $0.name.isEmpty ? AIClientID.displayName(reported) : $0.name } ?? AIClientID.displayName(reported)
+        let client = AIDisplayText.sanitized(identifiedInvoker.map { $0.name.isEmpty ? "unnamed-launcher" : $0.name } ?? "unidentified")
+        let name = AIDisplayText.sanitized(
+            identifiedInvoker.map { $0.name.isEmpty ? AIClientID.displayName(reported) : $0.name } ?? AIClientID.displayName(reported),
+            maxLength: 100
+        )
         let tool = MCPTools.names.contains(req.tool) ? req.tool : "unknown"
         let p = prefs()
         func refuse(_ code: String, _ msg: String) -> Prep {
@@ -393,27 +458,28 @@ final class AIBridgeService {
         guard p.aiAccessEnabled else {
             return refuse("disabled", AIGate.decide(enabled: false, consent: nil, rateOK: { true }, clientName: name).message)
         }
-        guard let invoker else {
+        guard let invoker = identifiedInvoker, let key = canonicalKey else {
             return refuse("unidentified", "ShakeBoard couldn't tell which app launched shakeboard-mcp, so it can't ask for permission.")
         }
+        let safeInvoker = AIInvoker(key: key, label: invoker.label, name: invoker.name)
         let now = clock()
-        let decision = AIGate.decide(enabled: true, consent: p.aiClients[invoker.key], rateOK: {
-            let l = self.limiters[invoker.key] ?? AIRateLimiter()
-            self.limiters[invoker.key] = l
+        let decision = AIGate.decide(enabled: true, consent: p.aiClients[key], rateOK: {
+            let l = self.limiters[key] ?? AIRateLimiter()
+            self.limiters[key] = l
             return l.allow(now: now)
         }, clientName: name)
         switch decision {
         case .refuse(let code, let msg): return refuse(code, msg)
         case .askUser(let msg):
-            if !asking.contains(invoker.key) {
+            if !asking.contains(key) {
                 // A burst of new identities can't stack up panels.
                 guard asking.count < Self.maxOpenPrompts else {
                     return refuse("busy", "ShakeBoard is already asking about other apps. Try again in a moment.")
                 }
-                asking.insert(invoker.key)
-                askConsent(reported, invoker) { [weak self] allow in
-                    self?.asking.remove(invoker.key)
-                    self?.setConsent(invoker.key, "\(name) -- \(invoker.label)", allow)
+                asking.insert(key)
+                askConsent(reported, safeInvoker) { [weak self] allow in
+                    self?.asking.remove(key)
+                    self?.setConsent(key, AIDisplayText.sanitized("\(name) -- \(safeInvoker.label)"), allow)
                 }
             }
             return refuse("pending", msg)
@@ -436,7 +502,8 @@ final class AIConsentPanel {
     private var queue: [(name: String, detail: String, reported: String, done: (Bool) -> Void)] = []
 
     func ask(name: String, detail: String, reported: String, done: @escaping (Bool) -> Void) {
-        queue.append((name, detail, reported, done))
+        let strings = AIConsentStrings.sanitized(name: name, detail: detail, reported: reported)
+        queue.append((strings.name, strings.detail, strings.reported, done))
         if panel == nil { showNext() }
     }
 
@@ -480,19 +547,20 @@ struct AIConsentView: View {
     let reported: String    // what the MCP client says it is (unverified)
     let decide: (Bool) -> Void
     var body: some View {
+        let strings = AIConsentStrings.sanitized(name: name, detail: detail, reported: reported)
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: "hand.raised.fill").font(.system(size: 22)).foregroundStyle(Color.accentColor)
-                Text("Allow \(name) to read your clipboard history?").font(.system(size: 14, weight: .semibold))
+                Text("Allow \(strings.name) to read your clipboard history?").font(.system(size: 14, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("\(name) asked ShakeBoard for your copies through ShakeBoard's AI connection. It can search and read them; "
+            Text("\(strings.name) asked ShakeBoard for your copies through ShakeBoard's AI connection. It can search and read them; "
                  + "ShakeBoard replaces the passwords, keys and tokens it recognizes with [REDACTED] (best effort). It can't "
                  + "change or delete anything. Every request is logged in Settings > Privacy & AI, where you can revoke this.")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text("Verified: \(detail)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+            Text("Verified: \(strings.detail)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                 .lineLimit(2).truncationMode(.middle)
-            Text("Says it is: \(reported) (not verified)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
+            Text("Says it is: \(strings.reported) (not verified)").font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
                 .lineLimit(1).truncationMode(.middle)
             HStack {
                 Spacer()
