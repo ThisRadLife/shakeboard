@@ -446,7 +446,7 @@ final class OCRService: ObservableObject {
         let oldLive = liveShelfIDs
         liveShelfIDs = Set(items.map(\.id))
         eligibleShelfIDs = Set(items.filter { !$0.missing && StripState.isImageFile($0) }.map(\.id))
-        shelfItemsByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        shelfItemsByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         validatedShelfIDs.formIntersection(eligibleShelfIDs)
         failedShelfItems = failedShelfItems.filter { eligibleShelfIDs.contains($0.key) }
         let removed = oldLive.subtracting(liveShelfIDs)

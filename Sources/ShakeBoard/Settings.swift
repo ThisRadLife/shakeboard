@@ -211,7 +211,7 @@ struct SettingsAlert: Identifiable, Equatable {
         case failure, notice, attentionNotice
         var needsAttention: Bool { self != .notice }
     }
-    enum Action: Equatable { case openAccessibility, installUpdate }
+    enum Action: Equatable { case openAccessibility, installUpdate, resumeRetention }
     let id: String
     let section: SettingsSection
     let text: String
@@ -229,9 +229,17 @@ enum SettingsAlerts {
         var historyDegraded = false
         var historySaveFailed = false
         var pinsSaveFailed = false
+        var recoveryHoldNames: [String] = []
+        var recoveryHoldFailClosed: RecoveryHold.FailClosed? = nil
+        var recoveryReleaseFailed = false
         var pinboardsSetAside: String? = nil
         var pinboardsReadOnly = false
+        var pinboardsReadFailed = false
         var stacksSaveFailed = false
+        var stacksSetAside: String? = nil
+        var stacksReadOnly = false
+        var shelfSetAside: String? = nil
+        var shelfUnreadable = false
         var capturePaused = false
         var migrationFailure: PerchMigration.Failure? = nil
         var migrationLegacyLeftBehind: URL? = nil
@@ -296,16 +304,45 @@ enum SettingsAlerts {
         if s.pinsSaveFailed {
             out.append(.init(id: "pins", section: .clipboard, text: "Pins couldn't save -- check disk space."))
         }
-        if s.pinboardsReadOnly {
+        if !s.recoveryHoldNames.isEmpty || s.recoveryHoldFailClosed != nil {
+            var text: String
+            switch s.recoveryHoldFailClosed {
+            case .unreadable:
+                text = "ShakeBoard couldn't read its recovery marker, so all copies are being kept. Resume normal retention once you've checked your data."
+            case .unwritable:
+                text = "ShakeBoard couldn't record that recovery data was set aside, so all copies are kept for this launch only -- check disk space and permissions."
+            case nil:
+                let shown = s.recoveryHoldNames.prefix(3).joined(separator: ", ")
+                let remaining = s.recoveryHoldNames.count - 3
+                let names = remaining > 0 ? "\(shown), and \(remaining) more" : shown
+                text = "Recovery data was set aside (\(names)). All copies are temporarily kept."
+            }
+            if s.recoveryReleaseFailed {
+                text += " Resuming failed -- check permissions on ShakeBoard's data folder."
+            }
+            out.append(.init(id: "recovery-hold", section: .clipboard, text: text,
+                             action: .resumeRetention))
+        }
+        if s.pinboardsReadFailed {
+            out.append(.init(id: "pinboards-read-failed", section: .clipboard,
+                             text: "Pinboards file couldn't be read, so boards are read-only this launch. Your copies are kept; restart to try again."))
+        } else if s.pinboardsReadOnly {
             out.append(.init(id: "pinboards-readonly", section: .clipboard,
-                             text: "Pinboards file is unreadable and couldn't be set aside -- boards are read-only and copies are protected."))
+                             text: "Pinboards file is unreadable and couldn't be set aside -- boards are read-only and copies are protected. Restart to try again."))
         } else if let name = s.pinboardsSetAside {
             out.append(.init(id: "pinboards-set-aside", section: .clipboard,
-                             text: "Pinboards file was unreadable and set aside (\(name)). Copies are protected until you restart."))
+                             text: "Pinboards file was unreadable and set aside (\(name))."))
         }
         if s.stacksSaveFailed {
             out.append(.init(id: "stacks", section: .clipboard,
                              text: "Paste stacks couldn't save -- check disk space and ShakeBoard's stacks.json."))
+        }
+        if s.stacksReadOnly {
+            out.append(.init(id: "stacks-readonly", section: .clipboard,
+                             text: "Paste stacks file couldn't be read or set aside, so stacks are read-only this launch. Restart to try again."))
+        } else if let name = s.stacksSetAside {
+            out.append(.init(id: "stacks-set-aside", section: .clipboard,
+                             text: "Paste stacks file was unreadable and set aside (\(name))."))
         }
         if s.capturePaused {
             out.append(.init(id: "paused", section: .clipboard,
@@ -317,6 +354,13 @@ enum SettingsAlerts {
         if s.shelfSaveFailed {
             out.append(.init(id: "shelfsave", section: .shelf, text: "Shelf couldn't save -- check disk space."))
         }
+        if s.shelfUnreadable {
+            out.append(.init(id: "shelf-unreadable", section: .shelf,
+                             text: "Shelf file couldn't be read, so nothing will be saved over it this launch. Restart to try again."))
+        } else if let name = s.shelfSetAside {
+            out.append(.init(id: "shelf-set-aside", section: .shelf,
+                             text: "Shelf file was unreadable and set aside (\(name)). The shelf starts empty."))
+        }
         if s.addFailures > 0 {
             let n = s.addFailures
             out.append(.init(id: "add", section: .shelf, text: "Couldn't add \(n) item\(n == 1 ? "" : "s") to the shelf."))
@@ -326,6 +370,54 @@ enum SettingsAlerts {
 
     // The gear's warning dot: real failures only (a pause the user chose is shown, but isn't a warning).
     static func needsAttention(_ alerts: [SettingsAlert]) -> Bool { alerts.contains { $0.severity.needsAttention } }
+}
+
+enum ClearHistoryMessage {
+    static func text(pinnedCount: Int, inputs: SettingsAlerts.Inputs) -> String {
+        let heldNames = inputs.recoveryHoldNames
+        let hasSetAsideHistory = heldNames.contains { $0.hasPrefix("Clips-quarantine-") }
+        let hasUnreadablePinboards = inputs.pinboardsReadOnly || inputs.pinboardsReadFailed
+            || heldNames.contains { $0.hasPrefix("pinboards.json.unreadable-") || $0 == "pinboards.json (unreadable)" }
+        let hasUnreadableStacks = inputs.stacksReadOnly
+            || heldNames.contains { $0.hasPrefix("stacks.json.unreadable-") || $0 == "stacks.json (unreadable)" }
+        let hasRecoveryWarning = hasSetAsideHistory || hasUnreadablePinboards || hasUnreadableStacks
+            || inputs.recoveryHoldFailClosed != nil
+
+        guard hasRecoveryWarning else {
+            return pinnedCount > 0 ? "Pinned cards are kept. This can't be undone." : "This can't be undone."
+        }
+
+        var messages: [String] = []
+        if pinnedCount > 0 {
+            messages.append("Pinned cards that ShakeBoard can see are kept.")
+        }
+        if hasSetAsideHistory {
+            messages.append("Set-aside history folders from an earlier recovery are deleted too.")
+        } else {
+            switch inputs.recoveryHoldFailClosed {
+            case .unreadable:
+                messages.append("ShakeBoard couldn't read its recovery marker, so set-aside history folders may be deleted too.")
+            case .unwritable:
+                messages.append("ShakeBoard couldn't record a recovery, so set-aside history folders may be deleted too.")
+            case nil:
+                break
+            }
+        }
+        if hasUnreadablePinboards || hasUnreadableStacks {
+            let files: String
+            if hasUnreadablePinboards && hasUnreadableStacks {
+                files = "pinboards and paste stacks files"
+            } else if hasUnreadablePinboards {
+                files = "pinboards file"
+            } else {
+                files = "paste stacks file"
+            }
+            let stayingFiles = hasUnreadablePinboards && hasUnreadableStacks ? "Those files stay" : "That file stays"
+            messages.append("Copies that were pinned or stacked only in the set-aside or unreadable \(files) can't be identified, so they will be deleted. \(stayingFiles) on disk.")
+        }
+        messages.append("This can't be undone.")
+        return messages.joined(separator: " ")
+    }
 }
 
 // MARK: - Shortcut recording
@@ -393,6 +485,7 @@ final class SettingsModel: ObservableObject {
         var cancelCalibration: () -> Void = {}
         var clearHistory: () -> Void = {}
         var clearShelf: () -> Void = {}
+        var resumeRetention: () -> Void = {}
         var counts: () -> (history: Int, pinned: Int, shelf: Int, owned: Int) = { (0, 0, 0, 0) }
         var quit: () -> Void = {}
         // Privacy & AI
@@ -433,6 +526,9 @@ final class SettingsModel: ObservableObject {
     }
 
     var needsAttention: Bool { SettingsAlerts.needsAttention(alerts) }
+    var clearHistoryMessage: String {
+        ClearHistoryMessage.text(pinnedCount: counts.pinned, inputs: lastAlertInputs)
+    }
     var shouldShowUpdateChoice: Bool { updatesConfigured && !prefs.updateChoiceMade }
     func alerts(in s: SettingsSection) -> [SettingsAlert] { alerts.filter { $0.section == s } }
 
@@ -555,6 +651,7 @@ final class SettingsModel: ObservableObject {
         switch action {
         case .openAccessibility: actions.openAccessibility()
         case .installUpdate: checkForUpdates()
+        case .resumeRetention: actions.resumeRetention()
         }
     }
 
@@ -882,6 +979,7 @@ private struct UpdateChoiceBanner: View {
 private struct AlertRow: View {
     let alert: SettingsAlert
     @ObservedObject var model: SettingsModel
+    @State private var confirmResume = false
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: alertIcon)
@@ -889,8 +987,12 @@ private struct AlertRow: View {
             Text(alert.text).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if let action = alert.action {
-                Button(action == .installUpdate ? "Install\u{2026}" : "Open Accessibility Settings") {
-                    model.performAlertAction(action)
+                Button(buttonTitle(for: action)) {
+                    if action == .resumeRetention {
+                        confirmResume = true
+                    } else {
+                        model.performAlertAction(action)
+                    }
                 }
                 .controlSize(.small)
             }
@@ -900,6 +1002,21 @@ private struct AlertRow: View {
             .fill((alert.severity == .failure ? Color.orange : Color.secondary).opacity(0.10)))
         .overlay(RoundedRectangle(cornerRadius: 8)
             .strokeBorder((alert.severity == .failure ? Color.orange : Color.secondary).opacity(0.35)))
+        .confirmationDialog("Resume normal retention?", isPresented: $confirmResume) {
+            Button("Resume Normal Retention", role: .destructive) {
+                model.performAlertAction(.resumeRetention)
+            }
+        } message: {
+            Text("ShakeBoard will apply your history limits again and drop pinboard and stack entries for copies that no longer exist. The set-aside files stay on disk. This can't be undone.")
+        }
+    }
+
+    private func buttonTitle(for action: SettingsAlert.Action) -> String {
+        switch action {
+        case .installUpdate: return "Install\u{2026}"
+        case .openAccessibility: return "Open Accessibility Settings"
+        case .resumeRetention: return "Resume Normal Retention\u{2026}"
+        }
     }
 
     private var alertIcon: String {
@@ -1219,7 +1336,7 @@ private struct ClipboardPane: View {
         .confirmationDialog("Clear clipboard history?", isPresented: $confirmClear) {
             Button("Clear History", role: .destructive) { model.actions.clearHistory() }
         } message: {
-            Text(model.counts.pinned > 0 ? "Pinned cards are kept. This can't be undone." : "This can't be undone.")
+            Text(model.clearHistoryMessage)
         }
         SettingsGroup(title: "Never save copies from") {
             if model.prefs.ignoredApps.isEmpty {

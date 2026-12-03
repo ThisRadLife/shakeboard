@@ -152,8 +152,19 @@ final class PerchPrefsTests: XCTestCase {
 }
 
 final class SettingsAlertsTests: XCTestCase {
+    private func assertOnlyAlert(_ inputs: SettingsAlerts.Inputs,
+                                 _ expected: SettingsAlert,
+                                 file: StaticString = #filePath,
+                                 line: UInt = #line) {
+        let alerts = SettingsAlerts.compute(inputs)
+        XCTAssertEqual(alerts, [expected], file: file, line: line)
+        XCTAssertTrue(SettingsAlerts.needsAttention(alerts), file: file, line: line)
+    }
+
     func testNoAlertsWhenHealthy() {
-        XCTAssertTrue(SettingsAlerts.compute(.init()).isEmpty)
+        let alerts = SettingsAlerts.compute(.init())
+        XCTAssertTrue(alerts.isEmpty)
+        XCTAssertFalse(SettingsAlerts.needsAttention(alerts))
     }
 
     func testEveryFailureBecomesAnAlertInItsSection() {
@@ -193,25 +204,160 @@ final class SettingsAlertsTests: XCTestCase {
         var s = SettingsAlerts.Inputs()
         s.pinboardsSetAside = "pinboards.json.unreadable-1800000000"
 
-        let alerts = SettingsAlerts.compute(s)
-
-        XCTAssertTrue(alerts.contains {
-            $0.section == .clipboard
-                && $0.text == "Pinboards file was unreadable and set aside (pinboards.json.unreadable-1800000000). Copies are protected until you restart."
-        })
-        XCTAssertTrue(SettingsAlerts.needsAttention(alerts))
+        assertOnlyAlert(s, .init(
+            id: "pinboards-set-aside",
+            section: .clipboard,
+            text: "Pinboards file was unreadable and set aside (pinboards.json.unreadable-1800000000)."
+        ))
     }
 
     func testReadOnlyPinboardsWarnsThatCopiesAreProtected() {
         var s = SettingsAlerts.Inputs()
         s.pinboardsReadOnly = true
 
+        assertOnlyAlert(s, .init(
+            id: "pinboards-readonly",
+            section: .clipboard,
+            text: "Pinboards file is unreadable and couldn't be set aside -- boards are read-only and copies are protected. Restart to try again."
+        ))
+    }
+
+    func testRecoveryHoldNamesAreTruncatedAndResumeIsOffered() {
+        var s = SettingsAlerts.Inputs()
+        s.recoveryHoldNames = ["clips.json.bad", "pinboards.json.bad", "stacks.json.bad", "more.json.bad", "last.json.bad"]
+
+        assertOnlyAlert(s, .init(
+            id: "recovery-hold",
+            section: .clipboard,
+            text: "Recovery data was set aside (clips.json.bad, pinboards.json.bad, stacks.json.bad, and 2 more). All copies are temporarily kept.",
+            action: .resumeRetention
+        ))
+    }
+
+    func testUnreadableRecoveryMarkerFailsClosed() {
+        var s = SettingsAlerts.Inputs()
+        s.recoveryHoldFailClosed = .unreadable
+
+        assertOnlyAlert(s, .init(
+            id: "recovery-hold",
+            section: .clipboard,
+            text: "ShakeBoard couldn't read its recovery marker, so all copies are being kept. Resume normal retention once you've checked your data.",
+            action: .resumeRetention
+        ))
+    }
+
+    func testUnwritableRecoveryMarkerFailsClosedForThisLaunch() {
+        var s = SettingsAlerts.Inputs()
+        s.recoveryHoldFailClosed = .unwritable
+
+        assertOnlyAlert(s, .init(
+            id: "recovery-hold",
+            section: .clipboard,
+            text: "ShakeBoard couldn't record that recovery data was set aside, so all copies are kept for this launch only -- check disk space and permissions.",
+            action: .resumeRetention
+        ))
+    }
+
+    func testRecoveryReleaseFailureIsAppendedToHoldRow() {
+        var s = SettingsAlerts.Inputs()
+        s.recoveryHoldNames = ["clips.json.bad"]
+        s.recoveryReleaseFailed = true
+
+        assertOnlyAlert(s, .init(
+            id: "recovery-hold",
+            section: .clipboard,
+            text: "Recovery data was set aside (clips.json.bad). All copies are temporarily kept. Resuming failed -- check permissions on ShakeBoard's data folder.",
+            action: .resumeRetention
+        ))
+    }
+
+    func testPinboardsReadFailureGetsItsOwnRow() {
+        var s = SettingsAlerts.Inputs()
+        s.pinboardsReadFailed = true
+
+        assertOnlyAlert(s, .init(
+            id: "pinboards-read-failed",
+            section: .clipboard,
+            text: "Pinboards file couldn't be read, so boards are read-only this launch. Your copies are kept; restart to try again."
+        ))
+    }
+
+    func testPinboardsReadFailureDoesNotDuplicateReadOnlySetAsideState() {
+        var s = SettingsAlerts.Inputs()
+        s.pinboardsReadFailed = true
+        s.pinboardsReadOnly = true
+        s.pinboardsSetAside = "pinboards.json.unreadable-1800000000"
+
+        assertOnlyAlert(s, .init(
+            id: "pinboards-read-failed",
+            section: .clipboard,
+            text: "Pinboards file couldn't be read, so boards are read-only this launch. Your copies are kept; restart to try again."
+        ))
+    }
+
+    func testPinboardsReadOnlyWithoutReadFailureKeepsMoveFailureRow() {
+        var s = SettingsAlerts.Inputs()
+        s.pinboardsReadOnly = true
+
+        assertOnlyAlert(s, .init(
+            id: "pinboards-readonly",
+            section: .clipboard,
+            text: "Pinboards file is unreadable and couldn't be set aside -- boards are read-only and copies are protected. Restart to try again."
+        ))
+    }
+
+    func testPasteStacksSetAsideGetsClipboardFailureRow() {
+        var s = SettingsAlerts.Inputs()
+        s.stacksSetAside = "stacks.json.unreadable-1800000000"
+
+        assertOnlyAlert(s, .init(
+            id: "stacks-set-aside",
+            section: .clipboard,
+            text: "Paste stacks file was unreadable and set aside (stacks.json.unreadable-1800000000)."
+        ))
+    }
+
+    func testReadOnlyPasteStacksGetClipboardFailureRow() {
+        var s = SettingsAlerts.Inputs()
+        s.stacksReadOnly = true
+
+        assertOnlyAlert(s, .init(
+            id: "stacks-readonly",
+            section: .clipboard,
+            text: "Paste stacks file couldn't be read or set aside, so stacks are read-only this launch. Restart to try again."
+        ))
+    }
+
+    func testShelfSetAsideGetsShelfFailureRow() {
+        var s = SettingsAlerts.Inputs()
+        s.shelfSetAside = "shelf.json.corrupt"
+
+        assertOnlyAlert(s, .init(
+            id: "shelf-set-aside",
+            section: .shelf,
+            text: "Shelf file was unreadable and set aside (shelf.json.corrupt). The shelf starts empty."
+        ))
+    }
+
+    func testUnreadableShelfGetsShelfFailureRow() {
+        var s = SettingsAlerts.Inputs()
+        s.shelfUnreadable = true
+
+        assertOnlyAlert(s, .init(
+            id: "shelf-unreadable",
+            section: .shelf,
+            text: "Shelf file couldn't be read, so nothing will be saved over it this launch. Restart to try again."
+        ))
+    }
+
+    func testRecoveryHoldAndPinboardsSetAsideBothAppear() {
+        var s = SettingsAlerts.Inputs()
+        s.recoveryHoldNames = ["pinboards.json.unreadable-1800000000"]
+        s.pinboardsSetAside = "pinboards.json.unreadable-1800000000"
+
         let alerts = SettingsAlerts.compute(s)
 
-        XCTAssertTrue(alerts.contains {
-            $0.section == .clipboard
-                && $0.text == "Pinboards file is unreadable and couldn't be set aside -- boards are read-only and copies are protected."
-        })
+        XCTAssertEqual(alerts.map(\.id), ["recovery-hold", "pinboards-set-aside"])
         XCTAssertTrue(SettingsAlerts.needsAttention(alerts))
     }
 
@@ -228,6 +374,40 @@ final class SettingsAlertsTests: XCTestCase {
         XCTAssertFalse(SettingsAlerts.needsAttention(a), "a pause the user chose doesn't light the warning dot")
         s.shelfSaveFailed = true
         XCTAssertTrue(SettingsAlerts.needsAttention(SettingsAlerts.compute(s)))
+    }
+}
+
+@MainActor
+final class SettingsAlertActionTests: XCTestCase {
+    private final class FakeUpdater: UpdaterDriving {
+        var isConfigured = true
+        var canCheckForUpdates = true
+        var automaticallyChecksForUpdates = false
+        var availableUpdate: String?
+        var onStateChange: (() -> Void)?
+        private(set) var checkCount = 0
+
+        func checkForUpdates() { checkCount += 1 }
+    }
+
+    func testAlertActionsKeepExistingBehaviorAndResumeExactlyOnce() {
+        let suite = "shakeboard.tests.alert-actions.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let updater = FakeUpdater()
+        let model = SettingsModel(defaults: defaults, updater: updater)
+        var accessibilityCount = 0
+        var resumeCount = 0
+        model.actions.openAccessibility = { accessibilityCount += 1 }
+        model.actions.resumeRetention = { resumeCount += 1 }
+
+        model.performAlertAction(.resumeRetention)
+        model.performAlertAction(.openAccessibility)
+        model.performAlertAction(.installUpdate)
+
+        XCTAssertEqual(resumeCount, 1)
+        XCTAssertEqual(accessibilityCount, 1)
+        XCTAssertEqual(updater.checkCount, 1)
     }
 }
 

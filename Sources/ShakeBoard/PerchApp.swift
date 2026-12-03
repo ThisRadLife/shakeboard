@@ -153,6 +153,8 @@ struct ShelfItem: Identifiable {
 
 @MainActor
 final class ShelfModel: ObservableObject {
+    enum LoadProblem: Equatable { case unreadable, setAside(String), cannotSetAside }
+
     @Published var items: [ShelfItem] = []
     @Published var hovering = false
     @Published var selected: Set<UUID> = []
@@ -167,14 +169,22 @@ final class ShelfModel: ObservableObject {
     // status-menu line so a silent write failure (disk full, permissions) can't lose the shelf unseen.
     // NOT a badge/notification subsystem. Cleared on the next successful save(). (P1-6)
     @Published private(set) var lastSaveFailed = false
+    @Published private(set) var loadProblem: LoadProblem?
+    var isReadOnly: Bool { loadProblem == .unreadable || loadProblem == .cannotSetAside }
 
     // Base directory for shelf.json + the owned-copy Shelf/ folder. Defaults to Application Support/ShakeBoard;
     // tests inject a temp dir so the on-disk store is fully isolated. (P1-2)
     private let baseDir: URL
     private let defaults: UserDefaults
-    init(baseDir: URL? = nil, defaults: UserDefaults = PerchPaths.defaults) {
+    private let readData: (URL) throws -> Data
+    private let moveItem: (URL, URL) throws -> Void
+    init(baseDir: URL? = nil, defaults: UserDefaults = PerchPaths.defaults,
+         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
+         moveItem: @escaping (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }) {
         self.baseDir = baseDir ?? PerchPaths.base
         self.defaults = defaults
+        self.readData = readData
+        self.moveItem = moveItem
         reduceOnDrag = defaults.bool(forKey: "reduceOnDrag")
     }
 
@@ -310,6 +320,7 @@ final class ShelfModel: ObservableObject {
 
     @discardableResult
     private func save() -> Bool {
+        guard !isReadOnly else { lastSaveFailed = true; return false }
         let dtos = items.map { Stored(id: $0.id, bookmark: $0.bookmark, name: $0.url.lastPathComponent,
                                       ownedCopy: $0.ownedCopy) }
         let file = ShelfFile(version: Self.currentVersion, items: dtos)
@@ -335,7 +346,19 @@ final class ShelfModel: ObservableObject {
         }
     }
     func load() {
-        guard let data = try? Data(contentsOf: storeURL) else { return }   // no file yet == first run
+        loadProblem = nil
+        lastSaveFailed = false
+        items = []
+        let url = storeURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return }   // no file yet == first run
+        let data: Data
+        do {
+            data = try readData(url)
+        } catch {
+            loadProblem = .unreadable
+            lastSaveFailed = true
+            return
+        }
         let dtos: [Stored]
         var migrated = false
         if let file = try? JSONDecoder().decode(ShelfFile.self, from: data) {
@@ -354,8 +377,11 @@ final class ShelfModel: ObservableObject {
             quarantine(reason: "failed to decode")
             return
         }
+        var seenIDs = Set<UUID>()
+        // Keep the first stored item for each id so corrupt duplicates cannot reach id-keyed UI state.
+        let uniqueDTOs = dtos.filter { seenIDs.insert($0.id).inserted }
         var needsSave = migrated
-        items = dtos.map { dto in
+        items = uniqueDTOs.map { dto in
             var stale = false
             if let url = try? URL(resolvingBookmarkData: dto.bookmark, options: [],
                                   relativeTo: nil, bookmarkDataIsStale: &stale) {
@@ -379,10 +405,48 @@ final class ShelfModel: ObservableObject {
     // Move a shelf.json we won't/can't read to shelf.json.corrupt so a later save() can't overwrite the
     // (possibly recoverable) file. Used for both corrupt JSON and unknown-future schema versions. (F8/P1-9)
     private func quarantine(reason: String) {
-        let backup = storeURL.deletingLastPathComponent().appendingPathComponent("shelf.json.corrupt")
-        try? FileManager.default.removeItem(at: backup)
-        try? FileManager.default.moveItem(at: storeURL, to: backup)
-        NSLog("ShakeBoard: shelf.json quarantined (\(reason)); backed up to shelf.json.corrupt")
+        let url = storeURL
+        let base = url.deletingLastPathComponent()
+        var name = "shelf.json.corrupt"
+        var backup = base.appendingPathComponent(name)
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: backup.path) {
+            name = "shelf.json.corrupt-\(suffix)"
+            backup = base.appendingPathComponent(name)
+            suffix += 1
+        }
+        do {
+            try moveItem(url, backup)
+            loadProblem = .setAside(name)
+            NSLog("ShakeBoard: shelf.json quarantined (\(reason)); backed up to \(name)")
+        } catch {
+            loadProblem = .cannotSetAside
+            lastSaveFailed = true
+            NSLog("ShakeBoard: shelf.json quarantine failed (\(reason)): \(error)")
+        }
+    }
+}
+
+@MainActor
+enum HandoffIngest {
+    static func copyAndShelve(_ candidates: [URL], into store: URL,
+                              model: ShelfModel) -> (added: [URL], failures: Int) {
+        let fm = FileManager.default
+        var added: [URL] = []
+        var failures = 0
+        for source in candidates {
+            let destination = AppDelegate.uniqueStoreURL(in: store, name: source.lastPathComponent)
+            do {
+                try fm.copyItem(at: source, to: destination)
+                added.append(destination)
+                try? fm.removeItem(at: source)
+            } catch {
+                failures += 1
+                NSLog("ShakeBoard: shelf copy-in failed: \(error)")
+            }
+        }
+        if !added.isEmpty { model.add(added, owned: true) }
+        return (added, failures)
     }
 }
 
@@ -853,6 +917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipMonitor: ClipboardMonitor?
     // Pinboards are the source of truth. ClipPins is the compatibility view of the stable default board.
     lazy var pinboards = PinboardStore()
+    private(set) lazy var recoveryHold = RecoveryHold(baseDir: PerchPaths.base)
     private(set) lazy var clipPins = ClipPins(store: pinboards)
     private(set) lazy var stripState: StripState = {
         let st = StripState(shelf: model, store: clipStore, pins: clipPins, ocr: ocrService)
@@ -1082,7 +1147,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let stored = self.copyIntoShelfStore(urls)   // durable copies, not the volatile temp (F1)
             self.noteAddFailures(urls.count - stored.count)   // disk-full/copy failures -> one-line notice (P1-6)
-            if !stored.isEmpty { self.model.add(stored, owned: true) }   // ShakeBoard owns these copies (P1-8)
             if !self.stripState.summoned { self.scheduleHide(after: Timing.autoHideAfterDrop) }
         }
         // Text / web links dropped on the strip become pinned clips.
@@ -1431,28 +1495,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if truncated { NSLog("ShakeBoard: handoff exceeded 100 files; copied 100, left the rest for the sweep") }
         candidates.sort { $0.lastPathComponent < $1.lastPathComponent }
 
-        let store = shelfStoreURL()
-        var added: [URL] = []
-        var failures = 0
-        for f in candidates {
-            let dest = uniqueStoreURL(in: store, name: f.lastPathComponent)
-            do {
-                try fm.copyItem(at: f, to: dest)   // disk-full surfaces here as a throw -> counted failure (P1-11)
-                added.append(dest)
-                try? fm.removeItem(at: f)   // drop the source only AFTER a successful copy
-            } catch {
-                failures += 1                // keep the source -- it may be the only copy
-                NSLog("ShakeBoard: ingest copy failed: \(error)")
-            }
-        }
+        let result = HandoffIngest.copyAndShelve(candidates, into: shelfStoreURL(), model: model)
         // Tear down the handoff ONLY when every candidate committed AND nothing overflowed the cap -- so no
         // shared file is ever deleted without being copied. On failure or overflow, leave the folder; the
         // launch sweep is the backstop for anything left behind. (C5/F6/P1-7)
-        if failures == 0 && !truncated { try? fm.removeItem(at: dir) }
+        if result.failures == 0 && !truncated { try? fm.removeItem(at: dir) }
         // One-line, no-alert notice of anything that didn't land (copy/disk-full failures + oversized skips). (P1-6)
-        noteAddFailures(failures + skipped)
-        guard !added.isEmpty else { return }
-        model.add(added, owned: true)   // ShakeBoard owns these copies (P1-8)
+        noteAddFailures(result.failures + skipped)
+        guard !result.added.isEmpty else { return }
         reveal()
     }
     private func shelfStoreURL() -> URL {
@@ -1485,20 +1535,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // temp source is removed). Mirrors ingestHandoff for shared content -- these have no stable original
     // to bookmark, so ShakeBoard owns the copy. (F1)
     private func copyIntoShelfStore(_ urls: [URL]) -> [URL] {
-        let fm = FileManager.default
-        let store = shelfStoreURL()
-        var out: [URL] = []
-        for src in urls {
-            let dest = uniqueStoreURL(in: store, name: src.lastPathComponent)
-            do {
-                try fm.copyItem(at: src, to: dest)
-                out.append(dest)
-                try? fm.removeItem(at: src)   // just this file; siblings may still be copying (swept at launch)
-            } catch { NSLog("ShakeBoard: promise copy-in failed: \(error)") }
-        }
-        return out
+        HandoffIngest.copyAndShelve(urls, into: shelfStoreURL(), model: model).added
     }
-    private func uniqueStoreURL(in dir: URL, name: String) -> URL {
+    static func uniqueStoreURL(in dir: URL, name: String) -> URL {
         let fm = FileManager.default
         var dest = dir.appendingPathComponent(name)
         guard fm.fileExists(atPath: dest.path) else { return dest }
@@ -1559,33 +1598,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Called from didFinishLaunching, i.e. strictly AFTER model.load() in willFinishLaunching -- a capture
     // that reached the shelf before load() could otherwise save() over a non-empty shelf.json.
     private func startClipboard() {
-        // Pinboards first: retention runs inside load(), and every board membership must survive launch.
-        clipPins.load()
         let stack = pasteStack
-        stack.load()       // stacks.json: their clips are protected from retention, like pins
-        let boards = pinboards
-        clipStore.pinned = { [weak self, weak stack, weak boards] in
-            var ids = (stack?.pinnedIDs ?? []).union(boards?.allClipIDs ?? [])
-            if boards?.retentionUnknown == true {
-                ids.formUnion(self?.clipStore.clips.map(\.id) ?? [])
+        // StorageLaunch loads pinboards and stacks before clipStore.load(), where retention runs.
+        StorageLaunch.run(hold: recoveryHold, pinboards: pinboards, stack: stack, clipStore: clipStore) {
+            // The user's retention (Settings > Clipboard) applies from the first load.
+            let prefs = PerchPrefs(defaults: self.defaults)
+            self.clipStore.maxCount = prefs.historyMaxCount
+            self.clipStore.maxAge = prefs.historyMaxAge
+            // Before any clip leaves, make inherited "hidden from AI" durable.
+            self.clipStore.willDrop = { [weak self] in
+                guard let self else { return }
+                AIVisibility.persistInheritedHides(store: self.clipStore)
             }
-            return ids
         }
-        // The user's retention (Settings > Clipboard) applies from the first load.
         let prefs = PerchPrefs(defaults: defaults)
-        clipStore.maxCount = prefs.historyMaxCount
-        clipStore.maxAge = prefs.historyMaxAge
-        // Before any clip leaves (including retention inside load()), make inherited "hidden from AI" durable.
-        clipStore.willDrop = { [weak self] in
-            guard let self else { return }
-            AIVisibility.persistInheritedHides(store: self.clipStore)
-        }
-        clipStore.load()
         ocrService.startBackfill()
-        if !clipStore.isDegraded {
-            pinboards.prune(keeping: Set(clipStore.clips.map(\.id)))
-            stack.prune(keeping: Set(clipStore.clips.map(\.id)))
-        }
         pinboards.onRetentionReleased = Self.retentionReleaseHandler(
             isDegraded: { [weak self] in self?.clipStore.isDegraded ?? true },
             prune: { [weak self] in self?.clipStore.prune() }
@@ -2064,7 +2091,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 continue
             }
             let suffix = i == 0 ? "" : " (\(i + 1))"
-            let dest = uniqueStoreURL(in: shelfStoreURL(), name: "Image \(fmt.string(from: clip.createdAt))\(suffix).png")
+            let dest = Self.uniqueStoreURL(in: shelfStoreURL(), name: "Image \(fmt.string(from: clip.createdAt))\(suffix).png")
             do { try data.write(to: dest, options: .atomic) } catch {
                 noteAddFailures(1); NSLog("ShakeBoard: copied-image write failed: \(error)"); continue
             }
@@ -2107,9 +2134,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stripState.forgetHeads()
         clipStore.clearAll()            // keeps every clip referenced by a pinboard or stack
         if !clipStore.isDegraded {
-            pinboards.prune(keeping: Set(clipStore.clips.map(\.id)))
-            pasteStack.prune(keeping: Set(clipStore.clips.map(\.id)))
-            AIHiddenClips.shared.prune(keeping: Set(clipStore.clips.map(\.id)))
+            StorageLaunch.pruneReferences(hold: recoveryHold, pinboards: pinboards,
+                                          stack: pasteStack, clipStore: clipStore)
+            if !recoveryHold.isHeld {
+                AIHiddenClips.shared.prune(keeping: Set(clipStore.clips.map(\.id)))
+            }
         }
     }
     // The paste stack ends itself (restoring the clipboard) before history is wiped.
@@ -2190,6 +2219,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.cancelCalibration = { [weak self] in self?.cancelCalibration() }
         a.clearHistory = { [weak self] in self?.clearClipboardHistory(); self?.refreshSettings(full: true) }
         a.clearShelf = { [weak self] in self?.clearShelf(); self?.refreshSettings(full: true) }
+        a.resumeRetention = { [weak self] in
+            guard let self else { return }
+            StorageLaunch.resumeNormalRetention(hold: self.recoveryHold, pinboards: self.pinboards,
+                                                stack: self.pasteStack, clipStore: self.clipStore)
+            self.refreshSettings(full: true)
+        }
         a.counts = { [weak self] in
             guard let self else { return (0, 0, 0, 0) }
             return (self.clipStore.clips.count, self.clipPins.ids.count, self.model.items.count, self.model.ownedCount)
@@ -2267,9 +2302,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         i.historyDegraded = clipStore.isDegraded
         i.historySaveFailed = clipStore.lastSaveFailed
         i.pinsSaveFailed = clipPins.lastSaveFailed
+        i.recoveryHoldNames = recoveryHold.setAsideNames
+        i.recoveryHoldFailClosed = recoveryHold.failClosed
+        i.recoveryReleaseFailed = recoveryHold.releaseFailed
         i.pinboardsSetAside = pinboards.setAsideFileName
         i.pinboardsReadOnly = pinboards.readOnly
+        i.pinboardsReadFailed = pinboards.readFailed
         i.stacksSaveFailed = pasteStack.lastSaveFailed
+        i.stacksSetAside = pasteStack.setAsideFileName
+        i.stacksReadOnly = pasteStack.readOnly
+        switch model.loadProblem {
+        case .setAside(let name): i.shelfSetAside = name
+        case .unreadable, .cannotSetAside: i.shelfUnreadable = true
+        case nil: break
+        }
         i.capturePaused = PerchPrefs(defaults: defaults).capturePaused
         i.migrationFailure = migrationOutcome.legacyFailure
         i.migrationLegacyLeftBehind = migrationOutcome.legacyDataLeftBehind

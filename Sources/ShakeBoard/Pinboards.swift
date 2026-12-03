@@ -61,24 +61,29 @@ final class PinboardStore: ObservableObject {
     @Published private(set) var readOnly = false
     @Published private(set) var retentionUnknown = false
     @Published private(set) var setAsideFileName: String?
+    @Published private(set) var readFailed = false
 
     let url: URL
     private let legacyURL: URL
     private let clock: () -> Date
     private let moveItem: (URL, URL) throws -> Void
+    private let readData: (URL) throws -> Data
     private static let currentVersion = 1
     private struct File: Codable { var version: Int; var boards: [Pinboard] }
     private struct LegacyFile: Codable { var version: Int; var ids: [UUID] }
 
     // Called only after a successful mutation releases one or more memberships.
     var onRetentionReleased: () -> Void = { }
+    var pruneHeld: () -> Bool = { false }
 
     init(baseDir: URL = PerchPaths.base, clock: @escaping () -> Date = Date.init,
-         moveItem: @escaping (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }) {
+         moveItem: @escaping (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) },
+         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) }) {
         url = baseDir.appendingPathComponent("pinboards.json")
         legacyURL = baseDir.appendingPathComponent("clip-pins.json")
         self.clock = clock
         self.moveItem = moveItem
+        self.readData = readData
     }
 
     var defaultBoard: Pinboard? { boards.first { $0.isDefaultPinned } }
@@ -94,10 +99,21 @@ final class PinboardStore: ObservableObject {
         retentionUnknown = false
         setAsideFileName = nil
         lastSaveFailed = false
+        readFailed = false
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { migrateAndPersist(); return }
-        guard let data = try? Data(contentsOf: url),
-              let file = try? JSONDecoder().decode(File.self, from: data),
+        let data: Data
+        do {
+            data = try readData(url)
+        } catch {
+            boards = []
+            readOnly = true
+            retentionUnknown = true
+            lastSaveFailed = true
+            readFailed = true
+            return
+        }
+        guard let file = try? JSONDecoder().decode(File.self, from: data),
               file.version <= Self.currentVersion,
               let clean = Self.sanitize(file.boards) else {
             guard let setAsideFileName = quarantine() else {
@@ -225,11 +241,17 @@ final class PinboardStore: ObservableObject {
     }
 
     func prune(keeping existing: Set<UUID>) {
+        guard !pruneHeld() else { return }
         guard !retentionUnknown else { return }
         guard boards.contains(where: { !$0.clipIDs.allSatisfy(existing.contains) }) else { return }
         if commit({ value in
             for i in value.indices { value[i].clipIDs.removeAll { !existing.contains($0) } }
         }) { onRetentionReleased() }
+    }
+
+    func acknowledgeSetAside() {
+        guard !readOnly else { return }
+        retentionUnknown = false
     }
 
     private func migrateAndPersist() {
