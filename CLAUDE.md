@@ -220,6 +220,21 @@ over as promises). Dropping either works; promises are materialized into a temp 
 drag-pasteboard sniff was tried and proven unreliable on macOS 27 — drag-in goes through the AppKit
 `NSDraggingDestination`, not a global sniff.
 
+### Drag-out files
+
+Optimized shelf images use an owner-only `ShakeBoardDrag-<pid>` temp directory. Launch removes only dead-pid
+directories; the legacy shared directory is removed only when it and every direct child are over 24 hours old.
+Image optimization has a 64-image / 800 MP batch budget, plans required format conversions before optional reductions,
+returns originals after the budget, and never evicts files from a live drag. Clipboard exports are keyed by clip id and
+reused only while every file's size, full-precision mtime, and inode still match; missing files are recreated by original
+name only when every remaining file still matches. An edited file is never reused, adopted, or deleted by caps/release:
+a fresh export with the same name goes in a new owner-only subdirectory. Only Clear History, quit, and launch sweeps
+remove abandoned edited exports. Current exports remain live for 120 seconds and are released with grace when clips
+leave the store. Count and byte caps evict least-recently-dragged expired exports. The export root and each clip directory
+are verified as real current-user directories before use.
+Shelf bookmarks resolve without mounting or UI, and unavailable items stay greyed out with their bookmark bytes so
+they can recover on a later load.
+
 ### Other pieces in `PerchApp.swift`
 
 - **`ShakeDetector`** — counts back-and-forth reversals in the global mouse stream. `CalibrationSession` owns the timed calibration monitor and samples. Calibratable
@@ -230,15 +245,15 @@ drag-pasteboard sniff was tried and proven unreliable on macOS 27 — drag-in go
   `debugShakeLog` preference logs global/local event and current reversal counts once per second.
 - **`GlobalHotKey`** — Carbon `RegisterEventHotKey`. Handlers are keyed by id in a static dict because
   the C callback can't capture Swift context. Releasing the object unregisters it.
-- **`PerchHotKeys`** (`HotKeys.swift`) — the only global shortcuts: **Command-Space** shows/hides the
-  strip; an optional user-recorded **stack shortcut** (prefs key `stackShortcut`, unset by default)
-  stops all collecting and pasting, or else starts collecting into the selected stack. The Stacks button in the strip always works. **Never register Command-C /
-  Command-V (or other plain Command editing keys) globally** -- a Carbon hotkey swallows the keystroke
-  system-wide, breaking copy/paste and the paste stack's Cmd-V watcher; `HotKeyCombo.isAllowedForStack`
-  enforces this for the recorded shortcut. Registration failures are listed in Settings > Shortcuts. While
-  Settings records a new stack shortcut, `suspendStackShortcut(true)` unregisters the current one so it can be
-  re-typed.
-  Cmd-Space assumes Spotlight has been moved off Command-Space.
+- **`PerchHotKeys`** (`HotKeys.swift`) owns the only global shortcuts: a recordable strip shortcut
+  (prefs key `stripShortcut`, Command-Space by default) and an optional stack shortcut (prefs key
+  `stackShortcut`, unset by default). Strip changes register the new combination before releasing the old one
+  and persist only after registration succeeds. Recording either target suspends both shortcuts. Strip and stack
+  combinations are mutually exclusive. **Never register Command-C / Command-V (or other plain Command editing
+  keys) globally** -- a Carbon hotkey swallows the keystroke system-wide, breaking copy/paste and the paste stack's
+  Cmd-V watcher. Registration failures are listed in Settings > Shortcuts. ShakeBoard does not read system or other
+  apps' shortcut settings.
+  Carbon cannot detect that Spotlight consumes Command-Space; Settings explains how to move it or record another key.
 - **`healLoginItem`** — re-registers the `SMAppService` login item only when the binary's mod-time
   fingerprint changed (an ad-hoc rebuild orphans the prior registration). It deliberately leaves a
   user who turned the login item off alone. Moot once stably signed.
@@ -264,6 +279,7 @@ drag-pasteboard sniff was tried and proven unreliable on macOS 27 — drag-in go
   stacks, Paste Again re-arms from the top. Archive capped at 30.
 - Every clip any stack references (active or archived) is in `ClipStore.pinned`: safe from retention and Clear
   History, like a pin. Load stacks BEFORE `clipStore.load()` (retention runs inside it), prune after.
+- Delete on a stacked copy is refused with "Remove from stack first" before any board change.
 - Split into Stack makes each piece a derived clip (`derivedFrom` the source, inherits hidden-from-AI) and a new stack.
 
 ### Text in images (`TextRecognition.swift`)
@@ -305,6 +321,7 @@ All Copy/Paste Text actions create normal derived text clips and use the existin
   is the union of every board and every active/archived/undo-held stack. Prune stale board ids only when ClipStore is
   not degraded. Removing membership or deleting a board re-runs retention immediately; deleting a board never deletes
   a copy directly.
+- Delete on a stacked copy is refused with "Remove from stack first" before any board change.
 - Board chips follow the kind filters. Board and kind filters are mutually exclusive; board view is one searchable,
   persisted-order section. Internal clip-ref drops add/reorder without replacing the external file/text drag payload.
   Option-1 through Option-9 adds the selected copy to that board; bare and Command digits keep their paste behavior.
@@ -347,7 +364,8 @@ If the hold cannot be written, that launch fails closed in memory.
   while the window is open, and back to `.accessory` on close, re-activating the app you were in. Opening it
   dismisses a summoned strip first; the strip's own no-focus-steal rules are unchanged.
 - `PerchPrefs` wraps the prefs suite (keys `addImagesToShelf`, `shakeVariance` kept from earlier builds; new:
-  `shakeToShow`, `capturePaused`, `historyMaxCount`, `historyMaxDays`, `ignoredApps`, `reduceOnDrag`, `debugShakeLog`)
+  `shakeToShow`, `capturePaused`, `historyMaxCount`, `historyMaxDays`, `ignoredApps`, `reduceOnDrag`, `debugShakeLog`,
+  `stripShortcut`)
   and sanitizes every value.
   A missing `ignoredApps` defaults to Apple Passwords (`com.apple.Passwords`); the one-time
   `ignoredAppsPasswordsSeeded` migration adds it to an existing list without re-adding it after a user removes it.
@@ -365,6 +383,7 @@ If the hold cannot be written, that launch fails closed in memory.
   owns the `reduceOnDrag` toggle and confirmed Clear Shelf action; the strip's Shelf header keeps only the compact
   drag-out handle and offers confirmed clearing from its context menu. While the shelf is read-only, copied images
   stay visible in Recent: `StripState` ignores `hideImageClips` when `shelf.isReadOnly` because the shelf refuses the copy.
+  Removing an owned image from the shelf asks first; dragged-in files and non-image owned copies remove at once.
 
 ### Themes (`Themes.swift`)
 
@@ -387,8 +406,9 @@ If the hold cannot be written, that launch fails closed in memory.
 
 ### Reachability -- no menu-bar icon (`Reachability.swift`)
 
-- There is no `NSStatusItem`. Ways in: Command-Space (strip); the strip's gear and **Command-comma** (Settings);
-  **Command-Q** in the strip (quit -- the strip's key monitor only sees events aimed at its own panel, so it's never
+- There is no `NSStatusItem`. Ways in: the strip shortcut (Command-Space by default); the strip's gear and
+  **Command-comma** (Settings); **Command-Q** in the strip (quit -- the strip's key monitor only sees events aimed at
+  its own panel, so it's never
   global; Cmd-Q is ignored while editing, Cmd-comma isn't).
 - `applicationShouldHandleReopen` (relaunch from Spotlight / Finder / Dock while running) opens Settings and
   reveals (not summons) the strip. A duplicate launch with no share URL asks the running owner to show itself through
@@ -396,11 +416,16 @@ If the hold cannot be written, that launch fails closed in memory.
 - There is no launch-time strip reveal. At launch, `LaunchGreeting` decides: a cold launch you started shows Settings once (General); a login-item launch
   (`keyAELaunchedAsLogInItem`, or within 3 min of the console login in utmpx -- SMAppService doesn't always set the
   flag, and only when launch-at-login is on) stays silent; a validated Share-Extension cold launch stays silent
-  (no focus theft); a failed Command-Space opens Settings on Shortcuts even at login (no other way in). Dev runs
-  with `PERCH_DEBUG_SHOW` stay silent. **Never remove all of these at once** -- an agent app with no icon and no
+  (no focus theft); a failed effective strip shortcut opens Settings on Shortcuts even at login (no other way in).
+  Dev runs with `PERCH_DEBUG_SHOW` stay silent. **Never remove all of these at once** -- an agent app with no icon and no
   working hotkey is unreachable short of Activity Monitor.
-- Every open (Command-Space, shake, a copied image, relaunch) calls `StripState.goHome()` to select and scroll to the
-  leftmost card in categories and boards, or the newest Recent copy in All when available. `homeTarget` and
+- Command-Space, shake, and relaunch call `StripState.goHome()` to select and scroll to the leftmost card in categories
+  and boards, or the newest Recent copy in All when available. A new shelf image is shown on All when idle and the strip
+  is open or opening; categories, boards, and busy open strips are left alone. With add-to-shelf off, a copied image
+  never reveals or moves the strip (unchanged from before; it just appears in Recent). The "Show ShakeBoard when an
+  image is copied" setting applies only when images go to the shelf. An image copied into an already-open strip is always
+  placed, or left alone when busy, regardless of the 2 s open throttle. A pending shelf-removal confirmation is dismissed
+  when the strip hides or opens. `homeTarget` and
   `resetCursor()` share one rule (leftmost card for a category or board, newest Recent copy for All), so the other
   `resetCursor()` callers -- typing a query, Escape out of a board, deleting a board, arrows/Return with no cursor, and
   reconcile when the cursor vanished -- also land on the leftmost visible card inside a category. Clicking a filter chip

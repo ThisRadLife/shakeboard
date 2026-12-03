@@ -2,7 +2,7 @@
 //  HotKeys.swift
 //  ShakeBoard -- global shortcuts (Carbon only).
 //
-//    Command-Space        show/hide the strip (the only default shortcut)
+//    strip shortcut       show/hide the strip -- Command-Space by default; stored in prefs ("stripShortcut")
 //    stack shortcut       toggle the paste stack -- UNSET by default; stored in prefs ("stackShortcut"),
 //                         recorded in Settings > Shortcuts. The Stack button in the strip always works.
 //
@@ -31,7 +31,7 @@ struct CarbonHotKeyRegistrar: HotKeyRegistrar {
 }
 
 // A key plus Carbon modifier bits (cmdKey / shiftKey / optionKey / controlKey).
-struct HotKeyCombo: Equatable {
+struct HotKeyCombo: Hashable {
     let keyCode: UInt32
     let modifiers: UInt32
 
@@ -64,6 +64,15 @@ struct HotKeyCombo: Equatable {
         if modifiers == UInt32(cmdKey), Self.reservedWithCommand.contains(Int(keyCode)) { return false }
         if modifiers == UInt32(cmdKey | shiftKey), keyCode == UInt32(kVK_ANSI_Z) { return false }   // redo
         return true
+    }
+
+    func isAllowedForStack(stripShortcut: HotKeyCombo) -> Bool {
+        isAllowedForStack && self != stripShortcut
+    }
+
+    func isAllowedForStrip(stackShortcut: HotKeyCombo?) -> Bool {
+        guard self != stackShortcut else { return false }
+        return self == Self.toggleStrip || isAllowedForStack
     }
 
     var displayName: String {
@@ -103,9 +112,26 @@ struct HotKeyCombo: Equatable {
     }
 }
 
+enum ShortcutChangeResult: Equatable {
+    case success
+    case rejected
+    case registrationFailed
+}
+
+enum ShortcutText {
+    static let stripHint = "macOS does not tell apps whether another app or the system uses a shortcut. "
+        + "If Command-Space opens Spotlight, move Spotlight or record another shortcut."
+
+    static func stripRegistrationFailure(_ combo: HotKeyCombo) -> String {
+        let name = combo == .toggleStrip ? "Command-Space" : combo.displayName
+        return "\(name) (show/hide ShakeBoard) -- taken by another app"
+    }
+}
+
 @MainActor
 final class PerchHotKeys {
     static let stackShortcutKey = "stackShortcut"
+    static let stripShortcutKey = PerchPrefs.stripShortcutKey
 
     private let registrar: HotKeyRegistrar
     private let defaults: UserDefaults
@@ -120,6 +146,7 @@ final class PerchHotKeys {
     // True while Settings records a new stack shortcut: the current one is unregistered so pressing it
     // reaches the recorder instead of toggling the stack (a Carbon hotkey swallows the keystroke).
     private(set) var stackSuspended = false
+    private(set) var shortcutsSuspended = false
 
     init(registrar: HotKeyRegistrar = CarbonHotKeyRegistrar(), defaults: UserDefaults,
          onToggleStrip: @escaping () -> Void, onToggleStack: @escaping () -> Void) {
@@ -129,18 +156,57 @@ final class PerchHotKeys {
         self.onToggleStack = onToggleStack
     }
 
+    private var storedStackShortcut: HotKeyCombo? {
+        guard let combo = HotKeyCombo(plist: defaults.object(forKey: Self.stackShortcutKey)),
+              combo.isAllowedForStack else { return nil }
+        return combo
+    }
+
     // The saved stack shortcut, or nil when unset (the default) or invalid (never registered).
     var stackShortcut: HotKeyCombo? {
-        guard let c = HotKeyCombo(plist: defaults.object(forKey: Self.stackShortcutKey)), c.isAllowedForStack
-        else { return nil }
-        return c
+        guard let combo = storedStackShortcut,
+              combo.isAllowedForStack(stripShortcut: stripShortcut) else { return nil }
+        return combo
+    }
+
+    var stripShortcut: HotKeyCombo {
+        PerchPrefs(defaults: defaults).stripShortcut
+    }
+    var stripShortcutIsCustom: Bool { stripShortcut != .toggleStrip }
+
+    @discardableResult
+    func setStripShortcut(_ combo: HotKeyCombo?) -> ShortcutChangeResult {
+        let requested = combo ?? .toggleStrip
+        guard requested.isAllowedForStrip(stackShortcut: stackShortcut) else { return .rejected }
+        guard requested != stripShortcut else { return .success }
+
+        var newRegistration: HotKeyRegistration?
+        if started {
+            newRegistration = registrar.register(keyCode: requested.keyCode, modifiers: requested.modifiers) {
+                [weak self] in self?.onToggleStrip()
+            }
+            guard newRegistration != nil else { return .registrationFailed }
+        }
+
+        var prefs = PerchPrefs(defaults: defaults)
+        prefs.stripShortcut = requested
+        stripFailed = false
+        if started && !shortcutsSuspended {
+            stripReg = newRegistration
+        }
+        return .success
+    }
+
+    @discardableResult
+    func resetStripShortcut() -> ShortcutChangeResult {
+        setStripShortcut(nil)
     }
 
     // Save (or clear with nil) the stack shortcut and re-register it. False = not allowed; nothing changes.
     @discardableResult
     func setStackShortcut(_ combo: HotKeyCombo?) -> Bool {
         if let combo {
-            guard combo.isAllowedForStack else { return false }
+            guard combo.isAllowedForStack(stripShortcut: stripShortcut) else { return false }
             defaults.set(combo.plist, forKey: Self.stackShortcutKey)
         } else {
             defaults.removeObject(forKey: Self.stackShortcutKey)
@@ -151,19 +217,14 @@ final class PerchHotKeys {
 
     func start() {
         started = true
-        if stripReg == nil {
-            stripReg = registrar.register(keyCode: HotKeyCombo.toggleStrip.keyCode,
-                                          modifiers: HotKeyCombo.toggleStrip.modifiers) { [weak self] in
-                self?.onToggleStrip()
-            }
-            stripFailed = stripReg == nil
-        }
+        registerStrip()
         registerStack()
     }
 
     func stop() {
         started = false
         stackSuspended = false
+        shortcutsSuspended = false
         stripReg = nil
         stackReg = nil
         stripFailed = false
@@ -176,10 +237,30 @@ final class PerchHotKeys {
         if started { registerStack() }
     }
 
+    func suspendShortcuts(_ suspend: Bool) {
+        guard suspend != shortcutsSuspended else { return }
+        shortcutsSuspended = suspend
+        if started {
+            registerStrip()
+            registerStack()
+        }
+    }
+
+    private func registerStrip() {
+        stripReg = nil
+        stripFailed = false
+        guard !shortcutsSuspended else { return }
+        let combo = stripShortcut
+        stripReg = registrar.register(keyCode: combo.keyCode, modifiers: combo.modifiers) { [weak self] in
+            self?.onToggleStrip()
+        }
+        stripFailed = stripReg == nil
+    }
+
     private func registerStack() {
         stackReg = nil              // release the old registration first (re-recording the same combo)
         stackFailed = false
-        guard !stackSuspended, let combo = stackShortcut else { return }
+        guard !shortcutsSuspended, !stackSuspended, let combo = stackShortcut else { return }
         stackReg = registrar.register(keyCode: combo.keyCode, modifiers: combo.modifiers) { [weak self] in
             self?.onToggleStack()
         }
@@ -190,7 +271,7 @@ final class PerchHotKeys {
     var failures: [String] {
         var out: [String] = []
         if stripFailed {
-            out.append("Command-Space (show/hide ShakeBoard) -- Command-Space is taken by another app or Spotlight")
+            out.append(ShortcutText.stripRegistrationFailure(stripShortcut))
         }
         if stackFailed, let c = stackShortcut {
             out.append("\(c.displayName) (paste stack) -- taken by another app")

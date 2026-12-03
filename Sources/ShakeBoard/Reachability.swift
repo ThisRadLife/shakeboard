@@ -3,12 +3,13 @@
 //  ShakeBoard -- how you reach an app with no menu-bar icon.
 //
 //  ShakeBoard is an agent (LSUIElement): no Dock icon, and since v2 PR 5 no menu-bar icon either. The ways in:
-//    - Command-Space (the strip), the strip's gear and Command-comma (Settings), Command-Q in the strip (quit);
+//    - the strip shortcut (Command-Space by default), the strip's gear and Command-comma (Settings),
+//      Command-Q in the strip (quit);
 //    - relaunching ShakeBoard from Spotlight / Finder / the Dock while it runs -> Settings + the strip
 //      (`applicationShouldHandleReopen`);
 //    - a cold launch you started yourself (Spotlight / Finder) -> Settings once, so you can see it started.
 //      A login-item launch stays silent;
-//    - Command-Space failing to register -> Settings opens on Shortcuts with the failure shown, even at
+//    - the effective strip shortcut failing to register -> Settings opens on Shortcuts with the failure shown, even at
 //      login: without that key there is no other way in (except a Share-Extension launch: no focus theft).
 //
 
@@ -22,10 +23,10 @@ enum LaunchGreeting {
     static func section(loginLaunch: Bool, handoffLaunch: Bool = false, debugShow: Bool,
                         stripShortcutFailed: Bool, renameMigrationThisLaunch: Bool = false) -> SettingsSection? {
         if debugShow { return nil }                       // dev snapshot runs drive their own UI
-        // A share wins even over a failed Command-Space: the strip is revealed for it, with the gear's warning
+        // A share wins even over a failed strip shortcut: the strip is revealed for it, with the gear's warning
         // dot, and the next launch / relaunch opens Settings -- never steal focus from the app you shared from.
         if handoffLaunch { return nil }
-        if stripShortcutFailed { return .shortcuts }      // no Command-Space = no way in; say so
+        if stripShortcutFailed { return .shortcuts }      // no strip shortcut = no way in; say so
         if renameMigrationThisLaunch { return .general }  // the renamed app needs one-click permission re-grants
         if loginLaunch { return nil }
         return .general

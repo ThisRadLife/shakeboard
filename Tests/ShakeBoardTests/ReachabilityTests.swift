@@ -19,6 +19,14 @@ final class ReachabilityTests: XCTestCase {
         XCTAssertEqual(LaunchGreeting.section(loginLaunch: true, debugShow: false, stripShortcutFailed: true), .shortcuts)
         XCTAssertEqual(LaunchGreeting.section(loginLaunch: false, debugShow: false, stripShortcutFailed: true), .shortcuts)
     }
+    func testEffectiveStripShortcutFailureOpensShortcutsAtLogin() {
+        XCTAssertEqual(LaunchGreeting.section(loginLaunch: true, debugShow: false,
+                                              stripShortcutFailed: true), .shortcuts)
+    }
+    func testEffectiveStripShortcutFailureOpensShortcutsOnColdLaunch() {
+        XCTAssertEqual(LaunchGreeting.section(loginLaunch: false, debugShow: false,
+                                              stripShortcutFailed: true), .shortcuts)
+    }
     func testDevSnapshotRunsStaySilent() {
         XCTAssertNil(LaunchGreeting.section(loginLaunch: false, debugShow: true, stripShortcutFailed: true))
     }

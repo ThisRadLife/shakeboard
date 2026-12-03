@@ -149,6 +149,12 @@ final class PerchPrefsTests: XCTestCase {
         p.historyMaxDays = 1
         XCTAssertEqual(p.historyMaxAge, 24 * 3600)
     }
+
+    func testHistoryLimitsHintSaysTheFirstReachedLimitWinsAndPinnedCopiesNeverExpire() {
+        let hint = PerchPrefs.historyLimitsHint.lowercased()
+        XCTAssertTrue(hint.contains("whichever limit is reached first"))
+        XCTAssertTrue(hint.contains("pinned") && hint.contains("never expire"))
+    }
 }
 
 final class SettingsAlertsTests: XCTestCase {
@@ -616,5 +622,250 @@ final class SettingsReviewFixR2Tests: XCTestCase {
         pb.set([[RawRep(type: ClipTypes.plainText, data: Data("ok".utf8))]])
         m.tick()
         XCTAssertEqual(got, 1)
+    }
+}
+
+final class StripShortcutRecorderLogicTests: XCTestCase {
+    private let command = UInt32(cmdKey)
+    private let control = UInt32(controlKey)
+    private let option = UInt32(optionKey)
+
+    func testStripRecorderAcceptsCommandSpaceAndAValidCustomCombo() {
+        let custom = HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: control | option)
+        XCTAssertEqual(
+            ShortcutRecorderLogic.verdict(for: .toggleStrip, target: .strip, otherShortcut: nil),
+            .accept(.toggleStrip)
+        )
+        XCTAssertEqual(
+            ShortcutRecorderLogic.verdict(for: custom, target: .strip, otherShortcut: nil),
+            .accept(custom)
+        )
+    }
+
+    func testStripRecorderRejectsMissingModifierEditingKeyAndStackEqualityWithSpecificMessages() {
+        let stack = HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: control | option)
+        assertReject(
+            ShortcutRecorderLogic.verdict(
+                for: HotKeyCombo(keyCode: UInt32(kVK_ANSI_L), modifiers: UInt32(shiftKey)),
+                target: .strip,
+                otherShortcut: stack
+            ),
+            contains: "Use Command, Control or Option with a key."
+        )
+        assertReject(
+            ShortcutRecorderLogic.verdict(
+                for: HotKeyCombo(keyCode: UInt32(kVK_ANSI_V), modifiers: command),
+                target: .strip,
+                otherShortcut: stack
+            ),
+            contains: "is copy, paste or cut in every app"
+        )
+        assertReject(
+            ShortcutRecorderLogic.verdict(for: stack, target: .strip, otherShortcut: stack),
+            contains: "is already the paste stack shortcut"
+        )
+    }
+
+    func testStackRecorderRejectsCurrentStripComboWithSpecificMessage() {
+        let strip = HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: control | option)
+        assertReject(
+            ShortcutRecorderLogic.verdict(for: strip, target: .stack, otherShortcut: strip),
+            contains: "already shows ShakeBoard"
+        )
+    }
+
+    func testEscapeDeleteAndModifierOnlyRemainRecorderControlsForEitherTarget() {
+        for target in [ShortcutRecorderTarget.strip, .stack] {
+            XCTAssertEqual(
+                ShortcutRecorderLogic.verdict(
+                    keyCode: UInt16(kVK_Escape), flags: [], target: target, otherShortcut: nil
+                ),
+                .cancel
+            )
+            XCTAssertEqual(
+                ShortcutRecorderLogic.verdict(
+                    keyCode: UInt16(kVK_Delete), flags: [], target: target, otherShortcut: nil
+                ),
+                .clear
+            )
+            XCTAssertEqual(
+                ShortcutRecorderLogic.verdict(
+                    keyCode: UInt16(kVK_Command), flags: [.command], target: target, otherShortcut: nil
+                ),
+                .keepWaiting
+            )
+        }
+    }
+
+    private func assertReject(_ verdict: ShortcutRecorderLogic.Verdict, contains text: String,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        guard case .reject(let message) = verdict else {
+            return XCTFail("Expected rejection, got \(verdict)", file: file, line: line)
+        }
+        XCTAssertTrue(message.contains(text), message, file: file, line: line)
+    }
+}
+
+@MainActor
+final class StripShortcutSettingsModelTests: XCTestCase {
+    private var defaults: UserDefaults!
+    private var suite: String!
+    private var model: SettingsModel!
+    private let custom = HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey))
+
+    override func setUp() {
+        super.setUp()
+        suite = "shakeboard.tests.strip-settings.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)!
+        model = SettingsModel(defaults: defaults)
+    }
+
+    override func tearDown() {
+        model = nil
+        defaults.removePersistentDomain(forName: suite)
+        super.tearDown()
+    }
+
+    func testModelShowsEffectiveStripNameAndCustomResetState() {
+        model.actions.stripShortcut = { [custom] in custom }
+        model.refresh(alertInputs: .init())
+        XCTAssertEqual(model.stripShortcutName, custom.displayName)
+        XCTAssertTrue(model.stripShortcutIsCustom)
+
+        model.actions.stripShortcut = { .toggleStrip }
+        model.refresh(alertInputs: .init())
+        XCTAssertEqual(model.stripShortcutName, HotKeyCombo.toggleStrip.displayName)
+        XCTAssertFalse(model.stripShortcutIsCustom)
+    }
+
+    func testOnlyOneRecorderTargetCanBeActive() {
+        model.startRecording(.strip)
+        model.startRecording(.stack)
+        XCTAssertTrue(model.recording)
+        XCTAssertEqual(model.recordingTarget, .strip)
+        model.stopRecording()
+        XCTAssertNil(model.recordingTarget)
+    }
+
+    func testEscapeCancelsStripRecordingWithoutChangingShortcut() {
+        var changes = 0
+        model.actions.setStripShortcut = { _ in changes += 1; return .success }
+        model.startRecording(.strip)
+        XCTAssertTrue(model.handleRecorderKey(keyCode: UInt16(kVK_Escape), flags: []))
+        XCTAssertFalse(model.recording)
+        XCTAssertEqual(changes, 0)
+        XCTAssertNil(model.recorderMessage)
+    }
+
+    func testDeleteResetsStripButStillClearsStack() {
+        var stripValues: [HotKeyCombo?] = []
+        var stackValues: [HotKeyCombo?] = []
+        model.actions.setStripShortcut = { value in stripValues.append(value); return .success }
+        model.actions.setStackShortcut = { value in stackValues.append(value); return true }
+
+        model.startRecording(.strip)
+        XCTAssertTrue(model.handleRecorderKey(keyCode: UInt16(kVK_Delete), flags: []))
+        XCTAssertEqual(stripValues.count, 1)
+        XCTAssertNil(stripValues[0])
+        XCTAssertTrue(stackValues.isEmpty)
+
+        model.startRecording(.stack)
+        XCTAssertTrue(model.handleRecorderKey(keyCode: UInt16(kVK_Delete), flags: []))
+        XCTAssertEqual(stackValues.count, 1)
+        XCTAssertNil(stackValues[0])
+    }
+
+    func testStripRegistrationFailureKeepsPreviousNameAndExplainsTakenCombo() {
+        var effective = HotKeyCombo.toggleStrip
+        model.actions.stripShortcut = { effective }
+        model.actions.setStripShortcut = { _ in .registrationFailed }
+        model.refresh(alertInputs: .init())
+
+        model.startRecording(.strip)
+        XCTAssertTrue(model.handleRecorderKey(keyCode: UInt16(kVK_ANSI_K), flags: [.control, .option]))
+        XCTAssertTrue(model.recording, "a failed attempt stays in the recorder")
+        XCTAssertEqual(model.stripShortcutName, HotKeyCombo.toggleStrip.displayName)
+        XCTAssertEqual(model.recorderMessage, "\(custom.displayName) is taken by another app -- pick another.")
+        XCTAssertEqual(effective, .toggleStrip)
+    }
+
+    func testRecordingEitherTargetSuspendsAndRestoresBothShortcuts() {
+        var suspended: [Bool] = []
+        model.actions.suspendShortcuts = { suspended.append($0) }
+        model.startRecording(.strip)
+        model.stopRecording()
+        model.startRecording(.stack)
+        model.stopRecording()
+        XCTAssertEqual(suspended, [true, false, true, false])
+    }
+
+    func testCommandWAndQEndStripRecordingAndPassThrough() {
+        model.startRecording(.strip)
+        XCTAssertFalse(model.handleRecorderKey(keyCode: UInt16(kVK_ANSI_W), flags: [.command]))
+        XCTAssertFalse(model.recording)
+        model.startRecording(.strip)
+        XCTAssertFalse(model.handleRecorderKey(keyCode: UInt16(kVK_ANSI_Q), flags: [.command]))
+        XCTAssertFalse(model.recording)
+    }
+
+    func testHonestHintAndFailureLineUseNamedTextSeams() {
+        XCTAssertTrue(ShortcutText.stripHint.contains("does not tell apps"), ShortcutText.stripHint)
+        XCTAssertFalse(ShortcutText.stripHint.hasPrefix("Move Spotlight off Command-Space"), ShortcutText.stripHint)
+        XCTAssertTrue(ShortcutText.stripRegistrationFailure(custom).contains(custom.displayName))
+        XCTAssertFalse(ShortcutText.stripRegistrationFailure(custom).contains("Command-Space"))
+    }
+
+    func testResetStripShortcutUsesNilAndRefreshesEffectiveName() {
+        var values: [HotKeyCombo?] = []
+        var effective = custom
+        model.actions.stripShortcut = { effective }
+        model.actions.setStripShortcut = { value in
+            values.append(value)
+            effective = .toggleStrip
+            return .success
+        }
+        model.refresh(alertInputs: .init())
+        model.resetStripShortcut()
+        XCTAssertEqual(values.count, 1)
+        XCTAssertNil(values[0])
+        XCTAssertEqual(model.stripShortcutName, HotKeyCombo.toggleStrip.displayName)
+    }
+}
+
+final class ShortcutDocumentationTests: XCTestCase {
+    func testReadmeDoesNotClaimMacOSReportsSpotlightShortcutConflict() throws {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let readme = try String(contentsOf: repository.appendingPathComponent("README.md"), encoding: .utf8)
+        XCTAssertFalse(readme.contains("reports a shortcut conflict"))
+        XCTAssertTrue(readme.contains("pressing Command-Space by default (you can record another shortcut in Settings)"))
+        XCTAssertTrue(readme.contains("macOS does not report"))
+        XCTAssertTrue(readme.contains("Settings > Shortcuts"))
+    }
+
+    func testLaunchCopyCallsCommandSpaceTheDefault() throws {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for path in ["docs/launch/PRESS_KIT.md", "docs/launch/LAUNCH_POSTS.md"] {
+            let text = try String(contentsOf: repository.appendingPathComponent(path), encoding: .utf8)
+            let mentions = text.components(separatedBy: .newlines).filter { $0.contains("Command-Space") }
+            XCTAssertFalse(mentions.isEmpty, path)
+            for line in mentions {
+                XCTAssertTrue(line.contains("Command-Space by default"), "\(path): \(line)")
+            }
+        }
+    }
+}
+
+final class StripShortcutAlertTests: XCTestCase {
+    func testCustomStripFailureLightsGearAndAppearsInShortcuts() {
+        let combo = HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey))
+        let failure = ShortcutText.stripRegistrationFailure(combo)
+        var inputs = SettingsAlerts.Inputs()
+        inputs.hotKeyFailures = [failure]
+
+        let alerts = SettingsAlerts.compute(inputs)
+        XCTAssertTrue(SettingsAlerts.needsAttention(alerts))
+        XCTAssertTrue(alerts.contains { $0.section == .shortcuts && $0.text.contains(failure) })
     }
 }

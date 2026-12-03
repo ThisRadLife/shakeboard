@@ -304,7 +304,8 @@ final class OCRService: ObservableObject {
     init(baseDir: URL = PerchPaths.base, store: ClipStore, shelf: ShelfModel? = nil,
          recognizer: TextRecognizer = VisionTextRecognizer(), defaults: UserDefaults = PerchPaths.defaults,
          backfillDelay: TimeInterval = 0.3,
-         shelfMetadata: @escaping (ShelfItem) -> ShelfFileMetadata? = OCRService.readShelfMetadata,
+         bookmarkResolver: @escaping ShelfBookmarkResolver = ShelfBookmark.liveResolver,
+         shelfMetadata: ((ShelfItem) -> ShelfFileMetadata?)? = nil,
          cacheEncode: @escaping ([String: ShelfCacheEntry]) -> Data? = { try? JSONEncoder().encode($0) }) {
         self.baseDir = baseDir
         self.store = store
@@ -312,7 +313,7 @@ final class OCRService: ObservableObject {
         self.recognizer = recognizer
         self.defaults = defaults
         self.backfillDelay = backfillDelay
-        self.shelfMetadata = shelfMetadata
+        self.shelfMetadata = shelfMetadata ?? { OCRService.readShelfMetadata($0, resolver: bookmarkResolver) }
         self.cacheWriter = ShelfCacheWriter(encode: cacheEncode, write: writeOwnerOnlyFile)
         self.enabledState = PerchPrefs(defaults: defaults).recognizeTextInImages
         if enabledState {
@@ -591,10 +592,9 @@ final class OCRService: ObservableObject {
         revision += 1
     }
 
-    nonisolated private static func readShelfMetadata(_ item: ShelfItem) -> ShelfFileMetadata? {
-        var stale = false
-        guard let url = try? URL(resolvingBookmarkData: item.bookmark, options: [],
-                                 relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
+    nonisolated static func readShelfMetadata(_ item: ShelfItem,
+                                              resolver: ShelfBookmarkResolver = ShelfBookmark.liveResolver) -> ShelfFileMetadata? {
+        guard let (url, _) = try? ShelfBookmark.resolve(item.bookmark, resolver: resolver) else { return nil }
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),

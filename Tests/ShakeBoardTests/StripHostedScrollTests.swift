@@ -300,6 +300,29 @@ final class StripHostedScrollTests: XCTestCase {
         return x
     }
 
+    private func expectedFileOrigin(_ id: UUID,
+                                    file: StaticString = #filePath, line: UInt = #line) -> CGFloat {
+        let sections = state.sections
+        guard let index = sections.files.firstIndex(where: { $0.id == id }) else {
+            XCTFail("target shelf item is not in the hosted strip", file: file, line: line)
+            return -1
+        }
+        var x: CGFloat = 2
+        if !sections.pinned.isEmpty {
+            x += sectionWidth(sections.pinned.count) + 14
+        }
+        return x + CGFloat(index) * (StripView.cardSize.width + 7)
+    }
+
+    private func appendOwnedImage(_ name: String = "new-owned.png") throws -> ShelfItem {
+        let shelfDir = tmp.appendingPathComponent("Shelf", isDirectory: true)
+        try FileManager.default.createDirectory(at: shelfDir, withIntermediateDirectories: true)
+        let url = shelfDir.appendingPathComponent(name)
+        try Data([0]).write(to: url)
+        XCTAssertEqual(shelf.add([url], owned: true), 1)
+        return try XCTUnwrap(shelf.items.first { $0.url == url })
+    }
+
     @discardableResult
     private func waitForNewestRecent(_ context: String,
                                      file: StaticString = #filePath, line: UInt = #line) -> CGFloat {
@@ -411,5 +434,141 @@ final class StripHostedScrollTests: XCTestCase {
                              "new content unexpectedly jumped Images back home; actual origin.x = \(actual)")
         XCTAssertEqual(actual, middle, accuracy: 5,
                        "new content unexpectedly moved Images; middle origin.x = \(middle), actual origin.x = \(actual)")
+    }
+
+    func testNewShelfImageShownOnAllScrollsRealCardsViewToImage() throws {
+        try prepareHostedStrip()
+        let item = try appendOwnedImage()
+        let expected = expectedFileOrigin(item.id)
+
+        let outcome = state.revealForNewShelfImage(
+            item.id, stripWasShown: true, summoned: false,
+            isPreviewing: false, isDragging: false)
+
+        XCTAssertEqual(outcome, .showedNewImage)
+        let actual = waitForSettledOrigin({ abs($0 - expected) <= 12 },
+                                          message: "shown All did not reveal the new shelf image")
+        XCTAssertEqual(actual, expected, accuracy: 12)
+        XCTAssertEqual(state.cursor, .file(item.id))
+        XCTAssertFalse(state.homing)
+    }
+
+    func testNewShelfImageOpeningAllScrollsRealCardsViewToImage() throws {
+        try prepareHostedStrip()
+        scrollToMiddle()
+        let item = try appendOwnedImage()
+        let expected = expectedFileOrigin(item.id)
+
+        let outcome = state.revealForNewShelfImage(
+            item.id, stripWasShown: false, summoned: false,
+            isPreviewing: false, isDragging: false)
+
+        XCTAssertEqual(outcome, .showedNewImage)
+        let actual = waitForSettledOrigin({ abs($0 - expected) <= 12 },
+                                          message: "opening All did not reveal the new shelf image")
+        XCTAssertEqual(actual, expected, accuracy: 12)
+        XCTAssertEqual(state.cursor, .file(item.id))
+        XCTAssertFalse(state.homing)
+    }
+
+    func testNewShelfImageShownInImagesLeavesRealScrollAndCursorAlone() throws {
+        try prepareHostedStrip()
+        state.selectFilter(.images)
+        waitForStart("initial Images selection")
+        let before = scrollToMiddle()
+        let cursorBefore = state.cursor
+        let item = try appendOwnedImage()
+        let target = expectedFileOrigin(item.id)
+        XCTAssertGreaterThan(abs(before - target), 100,
+                             "negative control needs the new image away from the current origin")
+
+        let outcome = state.revealForNewShelfImage(
+            item.id, stripWasShown: true, summoned: false,
+            isPreviewing: false, isDragging: false)
+
+        XCTAssertEqual(outcome, .leftAlone)
+        let actual = waitForSettledOrigin({ abs($0 - before) <= 5 },
+                                          message: "shown Images moved for a copied image")
+        XCTAssertEqual(actual, before, accuracy: 5)
+        XCTAssertEqual(state.cursor, cursorBefore)
+        XCTAssertFalse(state.homing)
+    }
+
+    func testNewShelfImageShownInPinboardLeavesRealScrollAndCursorAlone() throws {
+        try prepareHostedStrip()
+        state.toggleBoard(boardID)
+        waitForStart("initial pinboard selection")
+        let before = scrollToMiddle()
+        let cursorBefore = state.cursor
+        let item = try appendOwnedImage()
+
+        let outcome = state.revealForNewShelfImage(
+            item.id, stripWasShown: true, summoned: false,
+            isPreviewing: false, isDragging: false)
+
+        XCTAssertEqual(outcome, .leftAlone)
+        let actual = waitForSettledOrigin({ abs($0 - before) <= 5 },
+                                          message: "shown pinboard moved for a copied image")
+        XCTAssertEqual(actual, before, accuracy: 5)
+        XCTAssertEqual(state.cursor, cursorBefore)
+        XCTAssertFalse(state.homing)
+    }
+
+    func testNewShelfImageShownDuringSearchLeavesRealScrollAndCursorAlone() throws {
+        try prepareHostedStrip()
+        state.query = "Copy number"
+        XCTAssertFalse(state.sections.isEmpty)
+        pump(for: 0.1)
+        let before = scrollToMiddle()
+        let cursorBefore = state.cursor
+        let item = try appendOwnedImage()
+
+        let outcome = state.revealForNewShelfImage(
+            item.id, stripWasShown: true, summoned: false,
+            isPreviewing: false, isDragging: false)
+
+        XCTAssertEqual(outcome, .leftAlone)
+        let actual = waitForSettledOrigin({ abs($0 - before) <= 5 },
+                                          message: "active search moved for a copied image")
+        XCTAssertEqual(actual, before, accuracy: 5)
+        XCTAssertEqual(state.cursor, cursorBefore)
+        XCTAssertFalse(state.homing)
+    }
+
+    func testNewShelfImageShownWithPicksLeavesRealScrollAndCursorAlone() throws {
+        try prepareHostedStrip()
+        let before = scrollToMiddle()
+        state.picks.toggle(textClips[0].id)
+        state.picks.toggle(textClips[1].id)
+        let cursorBefore = state.cursor
+        let item = try appendOwnedImage()
+
+        let outcome = state.revealForNewShelfImage(
+            item.id, stripWasShown: true, summoned: false,
+            isPreviewing: false, isDragging: false)
+
+        XCTAssertEqual(outcome, .leftAlone)
+        let actual = waitForSettledOrigin({ abs($0 - before) <= 5 },
+                                          message: "picked copies moved for a copied image")
+        XCTAssertEqual(actual, before, accuracy: 5)
+        XCTAssertEqual(state.cursor, cursorBefore)
+        XCTAssertFalse(state.homing)
+    }
+
+    func testNewShelfImageOpeningRememberedCategoryUsesStandardRealHome() throws {
+        try prepareHostedStrip()
+        state.selectFilter(.images)
+        waitForStart("initial Images selection")
+        scrollToMiddle()
+        let item = try appendOwnedImage()
+
+        let outcome = state.revealForNewShelfImage(
+            item.id, stripWasShown: false, summoned: false,
+            isPreviewing: false, isDragging: false)
+
+        XCTAssertEqual(outcome, .openedHome)
+        waitForStart("opening remembered Images category")
+        XCTAssertEqual(state.cursor, state.sections.order.first)
+        XCTAssertFalse(state.homing)
     }
 }

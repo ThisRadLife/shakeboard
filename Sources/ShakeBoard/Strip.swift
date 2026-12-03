@@ -17,6 +17,7 @@ import AppKit
 import Combine
 import Carbon
 import UniformTypeIdentifiers
+import Darwin
 
 // MARK: - Clip heads (the start of the real text, newlines kept)
 
@@ -76,6 +77,7 @@ final class StripState: ObservableObject {
     let store: ClipStore
     let pins: ClipPins
     let ocr: OCRService?
+    private let exportRegistry: StripExportRegistry?
 
     // A new search or filter drops the picks: Send to Stack only ever sends cards you can see.
     @Published var query = "" { didSet { if query != oldValue { picks.clear(); onQueryChanged?() } } }
@@ -101,6 +103,7 @@ final class StripState: ObservableObject {
     // Copies picked with Command-click / Shift-click, in click order (the order Send to Stack uses).
     @Published var picks = ClipPicks()
     @Published var notice: String?
+    @Published var pendingShelfRemoval: ShelfItem.ID?
     @Published var summoned = false
     // Something in Settings needs attention (a failure or actionable notice, not a chosen pause): orange gear dot.
     @Published var gearAlert = false
@@ -108,6 +111,7 @@ final class StripState: ObservableObject {
     @Published var scrollHome = 0                    // bump on every open: scroll the newest copy to the left edge
     var homing = false                               // a home scroll is pending: the cursor's own scroll stands down
     private(set) var homingGeneration = 0
+    private(set) var explicitHomeTarget: CardID?
     var homingSafetyDelay: TimeInterval = 0.5
     @Published var editing: EditSession?             // Cmd-E draft (survives the strip hiding; Esc drops it)
     @Published var editSaving = false                // a save is in flight: repeats are ignored
@@ -125,11 +129,13 @@ final class StripState: ObservableObject {
     private var knownClips: Set<UUID> = []
     private var previewKinds: [UUID: CardKind] = [:]
 
-    init(shelf: ShelfModel, store: ClipStore, pins: ClipPins, ocr: OCRService? = nil) {
+    init(shelf: ShelfModel, store: ClipStore, pins: ClipPins, ocr: OCRService? = nil,
+         exportRegistry: StripExportRegistry? = nil) {
         self.shelf = shelf
         self.store = store
         self.pins = pins
         self.ocr = ocr
+        self.exportRegistry = exportRegistry
         for pub in [shelf.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
                     store.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
                     pins.objectWillChange.map { _ in () }.eraseToAnyPublisher()] {
@@ -168,6 +174,10 @@ final class StripState: ObservableObject {
     func clip(_ id: UUID) -> Clip? { store.clip(id) }
     func file(_ id: UUID) -> ShelfItem? { shelf.items.first { $0.id == id } }
 
+    func dismissTransientPrompts() {
+        pendingShelfRemoval = nil
+    }
+
     nonisolated static func isImageFile(_ item: ShelfItem) -> Bool {
         UTType(filenameExtension: item.url.pathExtension.lowercased())?.conforms(to: .image) ?? false
     }
@@ -180,6 +190,7 @@ final class StripState: ObservableObject {
     /// strip's left edge. A crowded shelf can hold ~90 files before Recent -- opening at the start
     /// buried the newest copy screens away.
     func goHome() {
+        explicitHomeTarget = nil
         homing = true
         homingGeneration &+= 1
         let generation = homingGeneration
@@ -191,8 +202,22 @@ final class StripState: ObservableObject {
             self?.endHoming(generation: generation)
         }
     }
+    func goHome(target: CardID) {
+        explicitHomeTarget = target
+        homing = true
+        homingGeneration &+= 1
+        let generation = homingGeneration
+        cursor = target
+        scrollHome += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + homingSafetyDelay) { [weak self] in
+            self?.endHoming(generation: generation)
+        }
+    }
     func endHoming(generation: Int) {
-        if generation == homingGeneration { homing = false }
+        if generation == homingGeneration {
+            homing = false
+            explicitHomeTarget = nil
+        }
     }
     /// The card an open scrolls to is the leftmost in categories and boards. All prefers the newest Recent copy.
     var homeTarget: CardID? {
@@ -213,8 +238,14 @@ final class StripState: ObservableObject {
     }
     func reconcile() {
         if let board, pins.store.board(board) == nil { self.board = nil }
+        if let pendingShelfRemoval, file(pendingShelfRemoval) == nil { self.pendingShelfRemoval = nil }
         // Forget text that's no longer in history (cleared, evicted, deleted): it may be sensitive.
         let live = Set(store.clips.map(\.id))
+        let gone = knownClips.subtracting(live)
+        if !gone.isEmpty {
+            if let exportRegistry { exportRegistry.release(clipsGone: gone) }
+            else { StripExport.release(clipsGone: gone) }
+        }
         if heads.keys.contains(where: { !live.contains($0) }) { heads = heads.filter { live.contains($0.key) } }
         // A clip went away: drop decoded thumbnails too (they reload from disk for the clips that remain).
         if !knownClips.isSubset(of: live) { ClipThumbCache.removeAll() }
@@ -304,22 +335,25 @@ final class StripState: ObservableObject {
 
 // MARK: - Drag-out export (text as a file, images as PNGs)
 
-// Files handed to a drag live in <TMPDIR>/ShakeBoardDragOut-<pid>/<uuid>/, owner-only. Cleared at launch, on
-// Clear History (they can hold copied text) and at quit.
+// Files handed to a drag live in <TMPDIR>/ShakeBoardDragOut-<pid>/<clip-id>/, owner-only. A replacement for an
+// edited export lives in a fresh owner-only child directory. Cleared at launch, on Clear History and at quit.
 enum StripExport {
+    private struct ExportFile {
+        let name: String
+        let data: Data
+    }
+
+    @MainActor private static let shared = StripExportRegistry(root: root)
     static var root: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("ShakeBoardDragOut-\(getpid())", isDirectory: true)
     }
+    @MainActor
     static func clear() {
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory
-        for name in (try? fm.contentsOfDirectory(atPath: tmp.path)) ?? [] where name.hasPrefix("ShakeBoardDragOut-") {
-            // Only ours and dead processes' -- never another live ShakeBoard's drag in flight.
-            let pid = Int32(name.dropFirst("ShakeBoardDragOut-".count)) ?? 0
-            if pid == getpid() || (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH) || pid == 0 {
-                try? fm.removeItem(at: tmp.appendingPathComponent(name))
-            }
-        }
+        shared.clear()
+    }
+    @MainActor
+    static func release(clipsGone: Set<UUID>) {
+        shared.release(clipsGone: clipsGone)
     }
 
     static func fileExtension(for kind: CardKind, rich: Bool) -> String {
@@ -340,54 +374,113 @@ enum StripExport {
     // Disk IO on the caller's thread (drag start; payloads are capped at a few MB).
     @MainActor
     static func files(for clip: Clip, kind: CardKind, store: ClipStore) -> [URL] {
-        let fm = FileManager.default
+        shared.files(for: clip, kind: kind, store: store)
+    }
+
+    @MainActor
+    static func materialize(for clip: Clip, kind: CardKind, store: ClipStore, targetDirectory: URL,
+                            fileManager fm: FileManager) -> [URL] {
         let src = store.payloadDir(clip.id)
-        switch clip.kind {
-        case .files:
+        if clip.kind == .files {
             return clip.reps.filter { $0.type == ClipTypes.fileURL }.compactMap { r in
                 guard let d = try? Data(contentsOf: src.appendingPathComponent(r.file)),
                       let s = String(data: d, encoding: .utf8), let u = URL(string: s), u.isFileURL,
                       fm.fileExists(atPath: u.path) else { return nil }
                 return u
             }
-        case .image, .text, .url:
-            let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true,
-                                           attributes: [.posixPermissions: 0o700])) != nil else { return [] }
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-            var out: [URL] = []
-            if clip.kind == .image {
-                for (i, r) in clip.reps.filter({ $0.type == ClipTypes.png }).enumerated() {
-                    let dest = dir.appendingPathComponent(i == 0 ? "Image.png" : "Image \(i + 1).png")
-                    if (try? fm.copyItem(at: src.appendingPathComponent(r.file), to: dest)) != nil {
-                        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
-                        out.append(dest)
-                    }
-                }
-                return out
-            }
-            // One file for the whole copy. A multi-item text copy is joined (plain text, one item per
-            // line) rather than silently cut to its first item; RTF is kept only for a single item.
-            let rtf = clip.reps.first { $0.item == 0 && $0.type == ClipTypes.rtf }
-            let rich = kind == .richText && rtf != nil && clip.itemCount == 1
-            var data = Data()
-            if rich, let rtf, let d = try? Data(contentsOf: src.appendingPathComponent(rtf.file)) {
-                data = d
-            } else {
-                var parts: [Data] = []
-                for i in 0..<clip.itemCount {
-                    let r = clip.reps.first { $0.item == i && $0.type == ClipTypes.plainText }
-                        ?? clip.reps.first { $0.item == i && $0.type == ClipTypes.url }
-                    if let r, let d = try? Data(contentsOf: src.appendingPathComponent(r.file)) { parts.append(d) }
-                }
-                data = parts.joined(separator: Data("\n".utf8)).reduce(into: Data()) { $0.append($1) }
-            }
-            guard !data.isEmpty else { return [] }
-            let dest = dir.appendingPathComponent("\(baseName(clip.preview)).\(fileExtension(for: kind, rich: rich))")
-            guard (try? data.write(to: dest, options: .atomic)) != nil else { return [] }
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
-            return [dest]
         }
+        guard prepareDirectory(targetDirectory, withIntermediateDirectories: false, fileManager: fm),
+              ((try? fm.contentsOfDirectory(atPath: targetDirectory.path)) ?? ["unreadable"]).isEmpty,
+              let files = exportFiles(for: clip, kind: kind, store: store), !files.isEmpty else { return [] }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: targetDirectory.path)
+        return write(files, names: Set(files.map(\.name)), into: targetDirectory, fileManager: fm)
+    }
+
+    @MainActor
+    static func recreateMissing(for clip: Clip, kind: CardKind, store: ClipStore, targetDirectory: URL,
+                                missingFileNames: Set<String>, fileManager fm: FileManager) -> [URL] {
+        guard !missingFileNames.isEmpty, isRealOwnedDirectory(targetDirectory),
+              let files = exportFiles(for: clip, kind: kind, store: store), !files.isEmpty,
+              missingFileNames.isSubset(of: Set(files.map(\.name))) else { return [] }
+        let written = write(files, names: missingFileNames, into: targetDirectory, fileManager: fm)
+        guard written.count == missingFileNames.count else { return [] }
+        return files.map { targetDirectory.appendingPathComponent($0.name) }
+    }
+
+    @MainActor
+    private static func exportFiles(for clip: Clip, kind: CardKind, store: ClipStore) -> [ExportFile]? {
+        let src = store.payloadDir(clip.id)
+        if clip.kind == .image {
+            return clip.reps.filter { $0.type == ClipTypes.png }.enumerated().compactMap { i, rep in
+                guard let data = try? Data(contentsOf: src.appendingPathComponent(rep.file)) else { return nil }
+                let base = i == 0 ? "Image" : "Image \(i + 1)"
+                return ExportFile(name: "\(base).png", data: data)
+            }
+        }
+
+        // One file for the whole copy. A multi-item text copy is joined (plain text, one item per line)
+        // rather than silently cut to its first item; RTF is kept only for a single item.
+        let rtf = clip.reps.first { $0.item == 0 && $0.type == ClipTypes.rtf }
+        let rich = kind == .richText && rtf != nil && clip.itemCount == 1
+        var data = Data()
+        if rich, let rtf, let richData = try? Data(contentsOf: src.appendingPathComponent(rtf.file)) {
+            data = richData
+        } else {
+            var parts: [Data] = []
+            for i in 0..<clip.itemCount {
+                let rep = clip.reps.first { $0.item == i && $0.type == ClipTypes.plainText }
+                    ?? clip.reps.first { $0.item == i && $0.type == ClipTypes.url }
+                if let rep, let part = try? Data(contentsOf: src.appendingPathComponent(rep.file)) {
+                    parts.append(part)
+                }
+            }
+            data = parts.joined(separator: Data("\n".utf8)).reduce(into: Data()) { $0.append($1) }
+        }
+        guard !data.isEmpty else { return nil }
+        return [ExportFile(name: "\(baseName(clip.preview)).\(fileExtension(for: kind, rich: rich))", data: data)]
+    }
+
+    private static func write(_ files: [ExportFile], names: Set<String>, into directory: URL,
+                              fileManager fm: FileManager) -> [URL] {
+        var written: [URL] = []
+        for file in files where names.contains(file.name) {
+            let destination = directory.appendingPathComponent(file.name)
+            var info = stat()
+            guard lstat(destination.path, &info) != 0, errno == ENOENT else {
+                for url in written { _ = url.path.withCString { unlink($0) } }
+                return []
+            }
+            do {
+                try file.data.write(to: destination, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+                written.append(destination)
+            } catch {
+                for url in written { _ = url.path.withCString { unlink($0) } }
+                return []
+            }
+        }
+        return written
+    }
+
+    private static func prepareDirectory(_ url: URL, withIntermediateDirectories: Bool,
+                                         fileManager fm: FileManager) -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return isRealOwnedDirectory(info) }
+        guard errno == ENOENT,
+              (try? fm.createDirectory(at: url,
+                                       withIntermediateDirectories: withIntermediateDirectories,
+                                       attributes: [.posixPermissions: 0o700])) != nil else { return false }
+        info = stat()
+        return lstat(url.path, &info) == 0 && isRealOwnedDirectory(info)
+    }
+
+    private static func isRealOwnedDirectory(_ info: stat) -> Bool {
+        info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) && info.st_uid == getuid()
+    }
+
+    private static func isRealOwnedDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && isRealOwnedDirectory(info)
     }
 }
 
@@ -417,6 +510,8 @@ enum StripClickFlags {
 
 @MainActor
 final class StripController {
+    static let removeFromStackNotice = "Remove from stack first"
+
     let state: StripState
     var quickLook: QuickLookController?
     var poster: EventPoster = SystemEventPoster()
@@ -510,6 +605,10 @@ final class StripController {
         let cmd = e.modifierFlags.contains(.command)
         let shift = e.modifierFlags.contains(.shift)
         let option = e.modifierFlags.contains(.option)
+        if code == kVK_Escape, state.pendingShelfRemoval != nil {
+            cancelShelfRemoval()
+            return true
+        }
         if state.editing != nil { return handleEditKey(code: code, cmd: cmd, shift: shift) }
         if state.renamingBoardID != nil {
             if code == kVK_Escape { state.renamingBoardID = nil; return true }
@@ -984,13 +1083,17 @@ final class StripController {
     func remove(_ id: CardID) {
         switch id {
         case .clip(let cid):
+            if stacks?.pinnedIDs.contains(cid) == true {
+                state.notice = Self.removeFromStackNotice
+                return
+            }
             guard state.pins.store.removeFromAll(cid) else {
                 state.notice = "Couldn't update pinboards -- the copy wasn't deleted."
                 return
             }
             state.store.remove(cid)
         case .file(let fid):
-            if let item = state.file(fid) { state.shelf.remove(item) }
+            if let item = state.file(fid) { requestShelfRemoval(item) }
         }
     }
 
@@ -1177,6 +1280,19 @@ struct StripView: View {
         } message: {
             Text("Images ShakeBoard saved from the clipboard are deleted. Files you dragged in stay where they are.")
         }
+        .confirmationDialog("Remove this image from the shelf?", isPresented: shelfRemovalPresented) {
+            Button("Remove Image", role: .destructive) { controller.confirmShelfRemoval() }
+            Button("Cancel", role: .cancel) { controller.cancelShelfRemoval() }
+        } message: {
+            Text("ShakeBoard saved this image copy. Removing it from the shelf also deletes the file.")
+        }
+    }
+
+    private var shelfRemovalPresented: Binding<Bool> {
+        Binding(
+            get: { state.pendingShelfRemoval != nil },
+            set: { presented in if !presented { controller.cancelShelfRemoval() } }
+        )
     }
 
     // MARK: rail (gear on top, Stack at the bottom)
@@ -1420,7 +1536,10 @@ struct StripView: View {
     private func finishHomeScroll(_ proxy: ScrollViewProxy) {
         let generation = state.homingGeneration
         DispatchQueue.main.async {
-            if let target = state.homeTarget { proxy.scrollTo(target, anchor: .leading) }
+            guard state.homingGeneration == generation else { return }
+            if let target = state.explicitHomeTarget ?? state.homeTarget {
+                proxy.scrollTo(target, anchor: .leading)
+            }
             state.endHoming(generation: generation)
         }
     }
@@ -1648,7 +1767,7 @@ struct StripView: View {
         return FileCard(item: item, number: number(id, order),
                         selected: state.cursor == id || shelf.selected.contains(item.id),
                         hovered: state.hovered == id, isImage: StripState.isImageFile(item),
-                        onRemove: { shelf.remove(item) })
+                        onRemove: { controller.requestShelfRemoval(item) })
             .id(id)
             .onTapGesture(count: 2) { if !item.missing { controller.openFile(item) } }
             .onTapGesture {
@@ -1675,7 +1794,7 @@ struct StripView: View {
                     Button("Copy Path") { ClipboardWriter.writeString(item.url.path) }
                     Divider()
                 }
-                Button("Remove", role: .destructive) { shelf.remove(item) }
+                Button("Remove", role: .destructive) { controller.requestShelfRemoval(item) }
             }
             .overlay(alignment: .bottomLeading) {
                 if state.ocr?.text(for: item) != nil { OCRBadge() }
