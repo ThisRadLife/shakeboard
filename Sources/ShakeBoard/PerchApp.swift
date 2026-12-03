@@ -124,12 +124,14 @@ enum Layout {
 
 // Reveal/hide timing (seconds).
 enum Timing {
-    static let fade = 0.18                             // reveal/hide alpha fade (P2-2)
+    static let fade = 0.18                             // hide alpha fade (P2-2)
     static let autoHideAfterReveal = 3.0              // shelf summoned but untouched
     static let autoHideAfterExit = 1.1               // cursor left the panel
     static let autoHideAfterDrop = 1.4               // a drop just landed
     static let staleHandoffAge: TimeInterval = 24 * 3600   // sweep handoff/promise dirs older than this
 }
+
+typealias PanelHideAnimator = (NSPanel, TimeInterval, @escaping () -> Void) -> Void
 
 // Size / count caps.
 enum Limits {
@@ -1367,6 +1369,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hosting = NSHostingView(rootView: ThemedHostingRoot(themes: themeStore) {
             StripView(
                 state: stripState, stack: pasteStack, controller: strip,
+                onHomeApplied: { [weak self] generation in
+                    self?.homeScrollApplied(generation: generation)
+                },
                 onGear: { [weak self] in self?.openSettings() },
                 onStack: { [weak self] in self?.pasteStack.railTapped() }
             )
@@ -1483,6 +1488,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // superseded and skip its orderOut -- otherwise a quick hide->show race would order the panel back
     // out mid-reveal. (P2-2)
     private var visibilityToken = 0
+    private var pendingHomeReveal: (token: Int, generation: Int)?
+    // Last resort only: 0.40 s comfortably outlasts a slow 280-card home but stays below
+    // StripState.homingSafetyDelay's 0.5 s default, bounding how long a stuck home can stay invisible.
+    var homeRevealSafetyDelay: TimeInterval = 0.40
+    var panelHideAnimator: PanelHideAnimator = { panel, duration, completion in
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            panel.animator().alphaValue = 0
+        }, completionHandler: completion)
+    }
     // The shelf's INTENDED visibility, updated synchronously on every show/hide. panel.isVisible stays true
     // for the whole hide fade, so toggles must read this instead.
     private(set) var shelfShown = false {
@@ -1542,12 +1557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shakeToggle.reset()   // Command-Space owns it now: a shake won't close it
         cancelHide()
         strip.target = strip.frontmostPID()
-        stripState.query = ""
-        stripState.board = nil
-        stripState.filter = .all
-        stripState.picks.clear()
-        stripState.notice = notice
-        stripState.summoned = true
+        stripState.prepareForSummon(notice: notice)
         stripState.goHome()          // newest copy selected and at the left edge
         if !shelfShown || !panel.isVisible { positionStrip() }
         showPanel()
@@ -1585,49 +1595,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stripDismissing = true
         defer { stripDismissing = false }
         if strip.previewShowing { quickLook.close() }
-        stripState.summoned = false
-        stripState.notice = nil
+        if stripState.summoned { stripState.summoned = false }
+        if stripState.notice != nil { stripState.notice = nil }
         relinquishShelfKey()
         cancelHide()
         hidePanel()
     }
-    // Fade the panel in without ever activating it -- orderFrontRegardless keeps focus with the app the
-    // user is working in; only the alpha animates. (P2-2)
+    // Keep an old scroll position transparent for the one turn needed to home it, then reveal at full alpha.
+    // orderFrontRegardless never activates ShakeBoard or steals focus from the app the user is working in.
     private func showPanel() {
         guard let panel else { return }
+        let wasFullyShown = shelfShown && panel.isVisible && panel.alphaValue > 0.99
         shelfShown = true
         visibilityToken += 1
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = Timing.fade
-            panel.animator().alphaValue = 1
+        let token = visibilityToken
+        let cardsVisible = stripState.editing == nil
+            && (stripState.filter != .stacks || stripState.board != nil)
+        if wasFullyShown {
+            pendingHomeReveal = nil
+            setPanelAlphaImmediately(1, panel: panel)
+        } else if stripState.homing, stripState.cursor != nil, cardsVisible {
+            pendingHomeReveal = (token, stripState.homingGeneration)
+            setPanelAlphaImmediately(0, panel: panel)
+            scheduleHomeRevealSafety(token: token)
+        } else {
+            pendingHomeReveal = nil
+            setPanelAlphaImmediately(1, panel: panel)
         }
+        panel.orderFrontRegardless()
+    }
+    private func homeScrollApplied(generation: Int) {
+        guard let pending = pendingHomeReveal,
+              pending.token == visibilityToken,
+              (generation &- pending.generation) >= 0,
+              shelfShown,
+              let panel else { return }
+        pendingHomeReveal = nil
+        setPanelAlphaImmediately(1, panel: panel)
+    }
+    private func scheduleHomeRevealSafety(token: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + homeRevealSafetyDelay) { [weak self] in
+            guard let self,
+                  let pending = self.pendingHomeReveal,
+                  pending.token == token,
+                  self.visibilityToken == token,
+                  self.shelfShown,
+                  let panel = self.panel else { return }
+            self.pendingHomeReveal = nil
+            self.setPanelAlphaImmediately(1, panel: panel)
+        }
+    }
+    private func setPanelAlphaImmediately(_ alpha: CGFloat, panel: NSPanel) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().alphaValue = alpha
+        }
+        panel.alphaValue = alpha
     }
     // Fade out, then orderOut and restore alpha for the next reveal. The token guard drops the orderOut if
     // a reveal happened during the fade. (P2-2)
     private func hidePanel() {
         stripState.dismissTransientPrompts()
-        guard let panel, panel.isVisible else { return }
+        guard let panel else {
+            pendingHomeReveal = nil
+            return
+        }
+        guard panel.isVisible else {
+            pendingHomeReveal = nil
+            return
+        }
         guard !quickLook.isActive(for: .shelf) else { return }   // keep the strip while its preview is up (or landing)
+        pendingHomeReveal = nil
         shelfShown = false
         shakeToggle.reset()
-        stripState.summoned = false
+        if stripState.summoned { stripState.summoned = false }
         visibilityToken += 1
         let token = visibilityToken
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = Timing.fade
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
+        panelHideAnimator(panel, Timing.fade) { [weak self] in
             // Animation completions fire on the main thread, so it's safe to assert main-actor isolation
             // here to reach visibilityToken/panel. (P2-2/P2-3)
             MainActor.assumeIsolated {
-                guard let self, self.visibilityToken == token else { return }   // superseded by a reveal
+                guard let self else { return }
+                guard self.visibilityToken == token else {
+                    if self.shelfShown, self.pendingHomeReveal == nil {
+                        self.setPanelAlphaImmediately(1, panel: panel)
+                    }
+                    return
+                }
                 panel.orderOut(nil)
                 panel.alphaValue = 1
                 self.stackBar?.suppressed = false
             }
-        })
+        }
+    }
+
+    func showPanelForTesting() { showPanel() }
+    func hidePanelForTesting() { hidePanel() }
+    func homeScrollAppliedForTesting(generation: Int) {
+        homeScrollApplied(generation: generation)
     }
     private func scheduleHide(after seconds: Double) {
         hideWork?.cancel()
