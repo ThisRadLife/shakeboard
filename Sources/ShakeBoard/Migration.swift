@@ -95,6 +95,28 @@ struct PerchMigration {
     struct RunningApplication {
         let terminate: () -> Void
         let isTerminated: () -> Bool
+
+        static func process(
+            pid: pid_t,
+            terminate: @escaping () -> Void,
+            kill: @escaping ProcessLiveness.Kill = Darwin.kill,
+            errno: @escaping () -> Int32 = { Darwin.errno },
+            startTime: @escaping ProcessLiveness.StartTimeReader = ProcessLiveness.liveStartTime
+        ) -> RunningApplication {
+            let capturedStartTime: UInt64?
+            if case .process(let value, _) = startTime(pid) {
+                capturedStartTime = value
+            } else {
+                capturedStartTime = nil
+            }
+            return RunningApplication(
+                terminate: terminate,
+                isTerminated: {
+                    ProcessLiveness.isGone(pid: pid, capturedStartTime: capturedStartTime,
+                                           kill: kill, errno: errno, startTime: startTime)
+                }
+            )
+        }
     }
 
     typealias RunningApplications = () -> [RunningApplication]
@@ -103,10 +125,12 @@ struct PerchMigration {
     let rename: Rename
     let hasRealData: HasRealData
     let preferences: Preferences
+    let legacySocketProbe: (String) -> UnixSocketLivenessProbe.State
     let runningApplications: RunningApplications
     let uptime: () -> TimeInterval
     let sleep: (TimeInterval) -> Void
     let clock: () -> Date
+    let terminationWait: TimeInterval
     let logger: (String) -> Void
     let resolveDataDirectory: (URL) -> Void
 
@@ -114,9 +138,13 @@ struct PerchMigration {
          rename: @escaping Rename = PerchMigration.atomicRename,
          hasRealData: @escaping HasRealData = PerchMigration.hasRealData,
          preferences: Preferences,
+         legacySocketProbe: @escaping (String) -> UnixSocketLivenessProbe.State = {
+             UnixSocketLivenessProbe.probe(path: $0)
+         },
          runningApplications: @escaping RunningApplications = PerchMigration.liveRunningApplications,
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          sleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+         terminationWait: TimeInterval = 5,
          clock: @escaping () -> Date = Date.init,
          logger: @escaping (String) -> Void = { NSLog("%@", $0) },
          resolveDataDirectory: @escaping (URL) -> Void) {
@@ -124,9 +152,11 @@ struct PerchMigration {
         self.rename = rename
         self.hasRealData = hasRealData
         self.preferences = preferences
+        self.legacySocketProbe = legacySocketProbe
         self.runningApplications = runningApplications
         self.uptime = uptime
         self.sleep = sleep
+        self.terminationWait = terminationWait
         self.clock = clock
         self.logger = logger
         self.resolveDataDirectory = resolveDataDirectory
@@ -286,7 +316,7 @@ struct PerchMigration {
             application.terminate()
         }
 
-        let deadline = uptime() + 5
+        let deadline = uptime() + terminationWait
         while applications.contains(where: { !$0.isTerminated() }) {
             let remaining = deadline - uptime()
             guard remaining > 0 else { return false }
@@ -321,7 +351,21 @@ struct PerchMigration {
             .appendingPathComponent("mcp", isDirectory: true)
             .appendingPathComponent("perch.sock")
         guard case .present(let info) = status(at: socket),
-              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFSOCK) else { return }
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFSOCK),
+              info.st_uid == getuid() else { return }
+        let probe = legacySocketProbe(socket.path)
+        guard probe == .stale else {
+            if case .unknown(let code) = probe {
+                logger("ShakeBoard migration: couldn't determine whether perch.sock is live: \(Self.errorText(code))")
+            }
+            return
+        }
+        var current = stat()
+        guard lstat(socket.path, &current) == 0,
+              current.st_dev == info.st_dev, current.st_ino == info.st_ino else {
+            logger("ShakeBoard migration: perch.sock changed during its liveness probe; leaving it untouched")
+            return
+        }
         if unlink(socket.path) != 0 {
             logger("ShakeBoard migration: couldn't remove stale perch.sock: \(Self.errorText(errno))")
         }
@@ -415,10 +459,7 @@ struct PerchMigration {
 
     private static func liveRunningApplications() -> [RunningApplication] {
         NSRunningApplication.runningApplications(withBundleIdentifier: legacyBundleID).map { app in
-            RunningApplication(
-                terminate: { _ = app.terminate() },
-                isTerminated: { app.isTerminated }
-            )
+            RunningApplication.process(pid: app.processIdentifier, terminate: { _ = app.terminate() })
         }
     }
 
@@ -438,5 +479,61 @@ struct PerchMigration {
 
     private static func errorText(_ code: Int32) -> String {
         String(cString: strerror(code))
+    }
+}
+
+enum ProcessLiveness {
+    typealias Kill = (_ pid: pid_t, _ signal: Int32) -> Int32
+
+    enum StartTimeRead: Equatable {
+        case process(value: UInt64, zombie: Bool)
+        case missing
+        case unavailable
+    }
+
+    typealias StartTimeReader = (_ pid: pid_t) -> StartTimeRead
+
+    static func isGone(
+        pid: pid_t,
+        capturedStartTime: UInt64?,
+        kill: Kill,
+        errno: () -> Int32,
+        startTime: StartTimeReader
+    ) -> Bool {
+        let result = kill(pid, 0)
+        if result != 0 {
+            let code = errno()
+            if code == ESRCH { return true }
+            guard code == EPERM else { return false }
+        }
+        guard let capturedStartTime else { return false }
+        switch startTime(pid) {
+        case .missing:
+            return true
+        case .unavailable:
+            return false
+        case .process(let currentStartTime, let zombie):
+            return zombie || currentStartTime != capturedStartTime
+        }
+    }
+
+    static func liveStartTime(_ pid: pid_t) -> StartTimeRead {
+        var query = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var process = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        let result = query.withUnsafeMutableBufferPointer { mib in
+            withUnsafeMutablePointer(to: &process) { pointer in
+                sysctl(mib.baseAddress, u_int(mib.count), pointer, &size, nil, 0)
+            }
+        }
+        guard result == 0 else {
+            return errno == ESRCH || errno == ENOENT ? .missing : .unavailable
+        }
+        guard size >= MemoryLayout<kinfo_proc>.size else { return .missing }
+        let started = process.kp_proc.p_starttime
+        let seconds = UInt64(max(0, started.tv_sec))
+        let microseconds = UInt64(max(0, started.tv_usec))
+        let value = seconds &* 1_000_000 &+ microseconds
+        return .process(value: value, zombie: Int32(process.kp_proc.p_stat) == Int32(SZOMB))
     }
 }

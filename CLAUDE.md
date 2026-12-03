@@ -166,12 +166,47 @@ copied once from the exact `com.dadequate.perch` CFPreferences domain without ov
 changing the old domain. A move or preference migration shows the one-time rename welcome and permission re-grant
 links; unit tests and `SHAKEBOARD_DATA_DIR` / `PERCH_DATA_DIR` dev runs skip migration.
 
+The old-app termination wait polls `kill(pid, 0)` and treats ESRCH as exited, then checks the process start time and
+zombie state to catch pid reuse and unreaped exits. It does not use `NSRunningApplication.isTerminated`, which needs a
+main run-loop turn; the launch path must not turn the run loop yet. The cap remains 5 s, and ambiguous liveness fails
+safe by using Perch in place for this launch. The single-instance lock is already held across the atomic rename.
+
+### Single instance (one owner per data folder)
+
+The real app locks `~/Library/Application Support/ShakeBoard.lock`, a sibling of both data folders. Keeping the lock
+outside the data folder means the Perch-to-ShakeBoard rename cannot move it, a launch using Perch in place still shares
+it, and taking the lock never creates a ShakeBoard data folder. A dev run instead locks `<overrideDir>/.shakeboard.lock`,
+so different dev data folders and the real app do not block one another. The file is opened 0600 with `O_CLOEXEC` and
+`O_NOFOLLOW`, verified as a regular current-user file, and held with nonblocking `flock` for the process lifetime. A
+contender polls every 50 ms for up to 3 s with plain sleeping and no run-loop turn.
+The one-copy guard is per user session, so it never blocks another logged-in user's copy.
+
+After the unit-test guard, the lock decision is the first action in `applicationWillFinishLaunching`, before migration,
+preferences, `model.load()`, every other store and the URL ingest handler. A duplicate touches no data: it registers a
+forwarding `shakeboard://` handler and forwards share URLs to the lock owner. When it forwarded one, it does not ask the
+owner to show itself: a share must never steal focus, and the owner's reopen would open Settings. It waits for the
+forward completions plus a 0.25 s grace (a completion is not delivery) under one shared 3 s cap, then exits. Only a
+duplicate with no `shakeboard://` URL asks the owner to show itself through the existing reopen behavior and waits for
+that request; a login-item duplicate forwards but never shows. If the lock PID cannot be verified, fallback is allowed
+only when exactly one other copy with the same bundle ID is running; an ambiguous or missing owner receives no forward
+or show request, leaving any share handoff untouched. If the guard cannot be set up for a reason other than contention,
+ShakeBoard runs unguarded and shows the reason in Settings >
+General, because refusing to run would make an iconless agent unreachable while running unguarded matches prior behavior.
+
+`LSMultipleInstancesProhibited` is not used. Apple's archived reference says, "LSMultipleInstancesProhibited (Boolean -
+macOS) indicates whether an app is prohibited from running simultaneously in multiple user sessions. If true, the app
+runs in only one user session at a time." The current key page says, "A Boolean value indicating whether more than one
+user can launch the app simultaneously." It would block other logged-in users and branch builds with the same bundle id.
+Unit-test hosts and `shakeboard-mcp` never take the data-folder lock. Older Perch and ShakeBoard builds do not take it,
+so the guard protects new-vs-new only; the AI socket probe is what keeps a new build from removing an older live socket.
+
 ### Cold-launch ordering constraint (easy to break)
 
-`model.load()` runs in `applicationWillFinishLaunching`, **before** the `shakeboard://` handler is
+The single-instance decision runs first in `applicationWillFinishLaunching`, before migration, `model.load()` and every
+store. On the owner path, `model.load()` runs **before** the `shakeboard://` ingest handler is
 registered. A cold-launch handoff URL is delivered between will- and didFinishLaunching; ingesting
 into an unloaded model would `save()` over `shelf.json` with only the new item and **wipe the
-existing shelf**. Keep the load before the handler registration.
+existing shelf**. A duplicate registers only the forwarding handler, never the ingest handler.
 
 `startClipboard()` delegates storage ordering to `StorageLaunch.run`: load the recovery hold, pinboards and paste
 stacks before `clipStore.load()`, because clip retention runs during that load and must already know every protected
@@ -353,7 +388,8 @@ If the hold cannot be written, that launch fails closed in memory.
   **Command-Q** in the strip (quit -- the strip's key monitor only sees events aimed at its own panel, so it's never
   global; Cmd-Q is ignored while editing, Cmd-comma isn't).
 - `applicationShouldHandleReopen` (relaunch from Spotlight / Finder / Dock while running) opens Settings and
-  reveals (not summons) the strip.
+  reveals (not summons) the strip. A duplicate launch with no share URL asks the running owner to show itself through
+  this same reopen; one that forwarded a share URL does not.
 - There is no launch-time strip reveal. At launch, `LaunchGreeting` decides: a cold launch you started shows Settings once (General); a login-item launch
   (`keyAELaunchedAsLogInItem`, or within 3 min of the console login in utmpx -- SMAppService doesn't always set the
   flag, and only when launch-at-login is on) stays silent; a validated Share-Extension cold launch stays silent
@@ -379,8 +415,15 @@ If the hold cannot be written, that launch fails closed in memory.
   `<data>/mcp/shakeboard.sock`. It must never read ShakeBoard's data folder itself. Before sending, it verifies the listener
   (`CodeIdentity.verifyPeer`): same uid, the ShakeBoard.app bundle it lives in, same Team ID -- so a process that replaces
   the socket can't feed it fake "clipboard" content.
-- **App side.** `AIBridgeServer`: dir 0700 (must be a real dir owned by us, never a symlink), socket 0600, a stale
-  socket is removed only if it is a socket. Each connection: same uid, and the peer's audit-token `SecCode` must be
+- **App side.** `AIBridgeServer`: dir 0700 (must be a real dir owned by us, never a symlink), socket 0600. Before an
+  existing owned socket is unlinked, a real nonblocking `connect(2)` probe waits up to 1 s for a reply: a live or
+  backlogged listener is never unlinked, and only a refused or missing socket is stale. A probe connection to an older
+  build is refused by its peer check and audited as `peer_refused`, which is harmless. `stop()` unlinks only the exact
+  socket inode this server bound. Each accepted socket's `SO_NOSIGPIPE` is set and checked first; a connection whose
+  flag cannot be set is dropped without a read or write, because `setsockopt` fails with EINVAL when the client
+  disconnects before the accept thread runs and the following write would raise SIGPIPE and kill the app. The 1 s
+  probe wait also avoids killing an older build that lacks this guard. Each connection: same uid, and the peer's
+  audit-token `SecCode` must be
   THIS bundle's `shakeboard-mcp` signed by our team (refusals audited as `peer_refused`). Hygiene only -- any same-user
   process can run the real helper -- so the real gates are in `AIBridgeService` / `AIGate`, in this order: master
   switch (`aiAccessEnabled`, **off by default**) -> consent -> 30 calls/min (charged only to an allowed app). **Consent
