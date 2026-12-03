@@ -45,6 +45,14 @@ final class QuickLookTests: XCTestCase {
         while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         XCTAssertTrue(cond(), what)
     }
+    private func waitForSignal(_ semaphore: DispatchSemaphore, _ what: String) {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if semaphore.wait(timeout: .now()) == .success { return }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTFail(what)
+    }
     private func previewDirs() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: tempRoot.path)) ?? []).filter { $0.hasPrefix(PreviewTempDir.prefix) }
     }
@@ -175,12 +183,18 @@ final class QuickLookTests: XCTestCase {
 
         let rtf = RawRep(type: ClipTypes.rtf, data: Data("{\\rtf1 hi}".utf8))
         let rich = ingest(store, [[rtf, textRep("hi")]])
-        XCTAssertEqual(ClipPreviewResolver.urls(for: rich, store: store, temp: temp).first?.pathExtension, "rtf",
-                       "richest representation wins")
+        let richEntry = ClipPreviewResolver.materialize(ClipPreviewResolver.plan(for: rich, store: store), into: temp).first
+        guard let richEntry, case .text(let richSource) = richEntry else {
+            return XCTFail("rich text must use the native viewer")
+        }
+        XCTAssertEqual(richSource.format, .rtf, "RTF formatting wins")
+        XCTAssertEqual(richSource.fallbacks.map(\.format), [.plainText])
         let plain = ingest(store, [[textRep("just text")]])
-        let txt = ClipPreviewResolver.urls(for: plain, store: store, temp: temp)
-        XCTAssertEqual(txt.first?.pathExtension, "txt")
-        XCTAssertEqual(try String(contentsOf: txt[0], encoding: .utf8), "just text")
+        let plainEntry = ClipPreviewResolver.materialize(ClipPreviewResolver.plan(for: plain, store: store), into: temp).first
+        guard let plainEntry, case .text(let plainSource) = plainEntry else {
+            return XCTFail("plain text must use the native viewer")
+        }
+        XCTAssertEqual(SafeTextPreview.load(plainSource), "just text")
 
         let real = tmp.appendingPathComponent("Report.pdf"); try Data("pdf".utf8).write(to: real)
         let files = ingest(store, [[RawRep(type: ClipTypes.fileURL, data: Data(real.absoluteString.utf8))],
@@ -221,9 +235,9 @@ final class QuickLookTests: XCTestCase {
         strip.state.resetCursor()
         XCTAssertTrue(strip.handleKey(key(kVK_Space, " ")))
         waitFor({ ql.isShowing(for: .shelf) }, "preview shown")
-        XCTAssertEqual(try String(contentsOf: ql.session!.current!, encoding: .utf8), "newer")
+        XCTAssertEqual(previewText(ql), "newer")
         XCTAssertTrue(strip.handleKey(key(kVK_RightArrow, "")))
-        waitFor({ (try? String(contentsOf: ql.session!.current!, encoding: .utf8)) == "older" }, "preview follows")
+        waitFor({ self.previewText(ql) == "older" }, "preview follows")
         XCTAssertTrue(strip.handleKey(key(kVK_Escape, "")))
         XCTAssertFalse(ql.isShowing, "Esc closes the preview first")
         XCTAssertTrue(previewDirs().isEmpty)
@@ -248,11 +262,30 @@ final class QuickLookTests: XCTestCase {
         bar.quickLook = ql; bar.store = store
         XCTAssertTrue(bar.handleKey(keyCode: kVK_Space))
         waitFor({ ql.isShowing(for: .stack) }, "preview shown")
-        XCTAssertEqual(try String(contentsOf: ql.session!.current!, encoding: .utf8), "first", "no hover: the next card")
+        XCTAssertEqual(previewText(ql), "first", "no hover: the next card")
         XCTAssertTrue(bar.handleKey(keyCode: kVK_Space))
         XCTAssertFalse(ql.isShowing, "Space again closes")
         XCTAssertTrue(bar.handleKey(keyCode: kVK_Escape))
         XCTAssertFalse(bar.handleKey(keyCode: kVK_ANSI_A), "other keys are not swallowed")
+    }
+
+    func testL8_codeFontClassificationIsSharedByStripAndStackPreviewOwners() {
+        let store = ClipStore(baseDir: dataDir); store.load()
+        let value = "import Foundation\nstruct Example {\n    let count = 1\n}"
+        let clip = ingest(store, [[textRep(value)]])
+        let presenter = QuickLookPanelPresenter()
+        let root = tempRoot, data = dataDir
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ql = QuickLookController(presenter: presenter,
+            makeTemp: { PreviewTempDir(root: root, dataDir: data) })
+        defer { ql.close() }
+        for owner in [PreviewOwner.shelf, .stack] {
+            ql.openClips([clip], store: store, owner: owner)
+            waitFor({ presenter.debugDisplayedText == value }, "\(owner) code displayed")
+            XCTAssertTrue(presenter.debugNativeView?.textView.font?.fontDescriptor.symbolicTraits.contains(.monoSpace) ?? false,
+                          "\(owner) must use the same code classifier")
+            ql.close()
+        }
     }
 
     // MARK: keyboard release (review HIGH 1)
@@ -401,6 +434,111 @@ final class QuickLookTests: XCTestCase {
         XCTAssertFalse(ql.isShowing)
     }
 
+    func testL8_deletedPayloadWhileRealPresenterLoadsShowsUnavailableNotStaleText() throws {
+        let store = ClipStore(baseDir: dataDir); store.load()
+        let clip = ingest(store, [[textRep("deleted")]])
+        guard let plan = ClipPreviewResolver.plan(for: clip, store: store).first,
+              case .text(let source) = plan.kind else { return XCTFail("missing text source") }
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let presenter = QuickLookPanelPresenter(loadPayload: { candidate in
+            started.signal()
+            _ = release.wait(timeout: .now() + 2)
+            return SafeTextPreview.loadPayload(candidate)
+        })
+        let root = tempRoot, data = dataDir
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ql = QuickLookController(presenter: presenter,
+            makeTemp: { PreviewTempDir(root: root, dataDir: data) })
+        defer { ql.close() }
+        ql.openClips([clip], store: store, owner: .shelf)
+        waitForSignal(started, "payload load started")
+        try FileManager.default.removeItem(at: source.url)
+        release.signal()
+        waitFor({ presenter.debugDisplayedText == "Preview unavailable" }, "missing payload fallback displayed")
+        XCTAssertNil(presenter.debugDisplayedAttributedText)
+        XCTAssertEqual(presenter.debugNativeView?.textView.string, "Preview unavailable")
+    }
+
+    func testL8_clearHistoryDuringTextLoadClosesPanelAndRejectsLateResult() {
+        let store = ClipStore(baseDir: dataDir); store.load()
+        let clip = ingest(store, [[textRep("late secret")]])
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let presenter = QuickLookPanelPresenter(loadPayload: { _ in
+            started.signal()
+            _ = release.wait(timeout: .now() + 2)
+            return .plain("late secret", isCode: false)
+        })
+        let root = tempRoot, data = dataDir
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ql = QuickLookController(presenter: presenter,
+            makeTemp: { PreviewTempDir(root: root, dataDir: data) })
+        ql.openClips([clip], store: store, owner: .shelf)
+        waitForSignal(started, "payload load started")
+        ql.closeClipPreviews()
+        release.signal()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertFalse(ql.isShowing)
+        XCTAssertFalse(presenter.isShowing)
+        XCTAssertNil(presenter.debugDisplayedText)
+        XCTAssertNil(presenter.debugDisplayedAttributedText)
+        XCTAssertEqual(presenter.debugNativeView?.textView.string, "")
+    }
+
+    func testL8_retargetDuringTextLoadDisplaysOnlyNewerClip() {
+        let store = ClipStore(baseDir: dataDir); store.load()
+        let old = ingest(store, [[textRep("old text")]])
+        let new = ingest(store, [[textRep("new text")]])
+        let oldStarted = DispatchSemaphore(value: 0)
+        let releaseOld = DispatchSemaphore(value: 0)
+        let presenter = QuickLookPanelPresenter(loadPayload: { source in
+            if source.title.contains("old text") {
+                oldStarted.signal()
+                _ = releaseOld.wait(timeout: .now() + 2)
+                return .plain("old text", isCode: false)
+            }
+            return .plain("new text", isCode: false)
+        })
+        let root = tempRoot, data = dataDir
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ql = QuickLookController(presenter: presenter,
+            makeTemp: { PreviewTempDir(root: root, dataDir: data) })
+        defer { ql.close() }
+        ql.openClips([old], store: store, owner: .shelf)
+        waitForSignal(oldStarted, "old payload load started")
+        waitFor({ ql.session != nil }, "old session established")
+        ql.retargetClip(new, store: store)
+        waitFor({ presenter.debugDisplayedText == "new text" }, "newer text displayed")
+        releaseOld.signal()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(presenter.debugDisplayedText, "new text")
+        XCTAssertEqual(presenter.debugNativeView?.textView.string, "new text")
+    }
+
+    func testL8_closeAndReopenClearsAttributedContentAndAppearance() {
+        let store = ClipStore(baseDir: dataDir); store.load()
+        let rich = ingest(store, [[RawRep(type: ClipTypes.rtf,
+            data: Data("{\\rtf1\\ansi{\\colortbl;\\red255\\green0\\blue0;}\\cf1\\b rich\\b0}".utf8))]])
+        let plain = ingest(store, [[textRep("plain reopen")]])
+        let presenter = QuickLookPanelPresenter()
+        let root = tempRoot, data = dataDir
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ql = QuickLookController(presenter: presenter,
+            makeTemp: { PreviewTempDir(root: root, dataDir: data) })
+        defer { ql.close() }
+        ql.openClips([rich], store: store, owner: .shelf)
+        waitFor({ presenter.debugDisplayedAttributedText != nil }, "RTF attributed text displayed")
+        XCTAssertEqual(presenter.debugNativeView?.appearance?.name, .aqua)
+        ql.close()
+        ql.openClips([plain], store: store, owner: .shelf)
+        waitFor({ presenter.debugDisplayedText == "plain reopen" }, "plain text reopened")
+        XCTAssertNil(presenter.debugDisplayedAttributedText)
+        XCTAssertNil(presenter.debugNativeView?.appearance)
+        XCTAssertFalse(presenter.debugNativeView?.drawsBackground ?? true)
+        XCTAssertFalse(presenter.debugNativeView?.textView.string.contains("rich") ?? true)
+    }
+
     func testController_deinitRemovesTemp() {
         var ql: QuickLookController? = makeController()
         ql!.open(owner: .shelf) { t in [t!.write(Data("x".utf8), name: "x.txt")!] }
@@ -412,7 +550,12 @@ final class QuickLookTests: XCTestCase {
     // MARK: strip cursor by card ID (v1 review MEDIUM 4, carried over)
 
     private func previewText(_ ql: QuickLookController) -> String? {
-        ql.session?.current.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        guard let content = ql.session?.currentContent else { return nil }
+        switch content {
+        case .quickLook(let url): return try? String(contentsOf: url, encoding: .utf8)
+        case .text(let source): return SafeTextPreview.load(source)
+        case .unavailable: return "Preview unavailable"
+        }
     }
 
     func testStrip_newClipAtFront_keepsCursorAndPreviewOnSameClip() {

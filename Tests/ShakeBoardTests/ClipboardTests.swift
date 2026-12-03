@@ -10,6 +10,7 @@ import AppKit
 
 final class FakePasteboard: PasteboardAccess {
     var changeCount = 0
+    var accessStatus: PasteboardAccessStatus = .notRequested
     var items: [[RawRep]] = []
     var extraTypes: Set<String> = []
     var bumpOnRead = false          // simulate a copy landing mid-read
@@ -21,12 +22,29 @@ final class FakePasteboard: PasteboardAccess {
     func set(_ items: [[RawRep]], extra: Set<String> = []) {
         self.items = items; extraTypes = extra; changeCount += 1
     }
-    func readSnapshot(allowed: [String], maxItems: Int, maxRepBytes: Int) -> RawSnapshot {
+    func readSnapshot(allowed: [String], maxItems: Int, limits: ClipReadLimits) -> RawSnapshot {
         let count = changeCount
-        let snap = RawSnapshot(changeCount: count, allTypes: types,
-                               items: items.prefix(maxItems).map { reps in
-                                   allowed.compactMap { t in reps.first { $0.type == t && $0.data.count <= maxRepBytes } }
-                               }.filter { !$0.isEmpty })
+        var total = 0
+        var dropped: Set<String> = []
+        var keptItems: [[RawRep]] = []
+        for sourceReps in items.prefix(maxItems) {
+            var kept: [RawRep] = []
+            for t in allowed {
+                if t == ClipTypes.tiff, kept.contains(where: { $0.type == ClipTypes.png }) { continue }
+                guard let rep = sourceReps.first(where: { $0.type == t }) else { continue }
+                let cap = limits.repCap(for: t)
+                guard rep.data.count <= cap, total <= limits.maxSnapshotBytes,
+                      rep.data.count <= limits.maxSnapshotBytes - total else {
+                    dropped.insert(t)
+                    continue
+                }
+                total += rep.data.count
+                kept.append(rep)
+            }
+            if !kept.isEmpty { keptItems.append(kept) }
+        }
+        let snap = RawSnapshot(changeCount: count, allTypes: types, items: keptItems,
+                               droppedForSize: dropped)
         if bumpOnRead { changeCount += 1; bumpOnRead = false }
         if bumpEveryRead { changeCount += 1 }
         return snap

@@ -355,7 +355,10 @@ If the hold cannot be written, that launch fails closed in memory.
 - `SettingsAlerts` turns every failure that used to be a status-menu line plus recovery holds and unreadable,
   set-aside or read-only shelf/pinboards/stacks files into a row in its section. Every failure lights the orange dot
   on the strip's gear (`StripState.gearAlert`), refreshed by a cheap 2 s tick; a user-chosen pause is shown but isn't
-  a warning. The recovery row offers confirmed "Resume Normal Retention..." while preserving set-aside files.
+  a warning. Capture-health failures add Clipboard rows for denied pasteboard access, prolonged Secure Input,
+  repeated unstable reads, and an oversized image; denied access offers Open Pasteboard Settings. An audit-log write
+  failure adds a Privacy & AI row only while AI access is on. The recovery row offers confirmed
+  "Resume Normal Retention..." while preserving set-aside files.
 - Dev: `PERCH_DEBUG_SHOW=settings` opens it; add `snapshot` to write `settings-<section>.png` per section into
   `SHAKEBOARD_DATA_DIR`.
 - Settings links directly to Accessibility, Login Items, Keyboard Shortcuts and pasteboard privacy. Shelf & Shake
@@ -441,11 +444,17 @@ If the hold cannot be written, that launch fails closed in memory.
   call -- gives every descendant its own mark, so evicting an ancestor can't un-hide it). Text is read off main with a bounded `FileHandle` read
   (`AIRecord.read`), cut to a raw byte budget (+8 KB margin) BEFORE redaction, redacted by `AIRedactor` at serve time; search runs over redacted text only; each
   call has a 24 MB / 3 s budget (`partial: true` when hit). Every payload carries `untrusted_content: true`. Shelf file
-  NAMES are only searchable with `aiIncludeShelfNames` (off by default); stats never report hidden counts.
+  NAMES are only searchable with `aiIncludeShelfNames` (off by default); stats never report hidden counts. Capture
+  tracks recently active apps and marks a copy hidden before storage if any is excluded from AI. Owned shelf images
+  inherit that decision through persisted shelf item ids, and those names are filtered from AI snapshots.
+- **Launcher identity text.** Consent keys accept bounded printable Unicode, normalize to NFC before persistence and
+  comparison, and reject unsafe or ambiguous values. Consent, Settings, and audit display strings remove controls,
+  formatting characters, private-use characters, and unsafe whitespace, then normalize and bound the result.
 - **Redaction rules must stay linear**: every quantifier that can start anywhere in a run is bounded (an unbounded
   `[class]+@` hung the suite on 256 KB of `a`). `testHostileInputStaysLinear` guards it.
 - **Audit** (`<data>/mcp/audit.jsonl`, 0600, trimmed at 1000 lines): time, client, tool, outcome, counts. Never text,
-  queries or clip ids.
+  queries or clip ids. A write failure is warn-only: requests are still answered, and Settings > Privacy & AI shows
+  the failure while AI access is enabled.
 - Secret fixtures in tests are assembled from fragments at runtime -- never commit a contiguous real-looking token.
 - Settings > Privacy & AI: master switch, contacts + shelf-names toggles, Connect (runs `claude mcp add ...` /
   `codex mcp add ...` in a login shell; disabled in a dev run so a branch build is never registered), allowed apps
@@ -453,20 +462,51 @@ If the hold cannot be written, that launch fails closed in memory.
   Settings snapshots render 1250 pt tall. With `SHAKEBOARD_DATA_DIR` (or legacy `PERCH_DATA_DIR`), keep the socket path
   under 104 bytes (short `/tmp` dir).
 
+### Clipboard capture limits and health
+
+- Reads cap each PNG or TIFF representation at 64 MB and the complete retained snapshot at 128 MB. A pasteboard's
+  lazy TIFF provider is not asked for data when a PNG for the same item is already retained. ClipStore performs its
+  pixel-size check before any TIFF conversion.
+- `CaptureHealth` warns immediately for denied pasteboard access, after two Secure Input blocks more than 60 seconds
+  apart, after three consecutive unstable reads, or after an oversized image representation is dropped. A successful
+  capture clears the event warnings; ignored, secret, and empty copies do not create misleading warnings.
+- M5 attribution carries apps active during an unsettled capture forward to the successful retry. If any is excluded
+  from AI, the clip is marked hidden before ingest completion, including deduplicated clips and owned shelf images.
+
 ### Quick Look (`QuickLook.swift`)
 
 Space previews like Finder: shelf (selected or hovered chip; Left/Right move, multi-select = list),
 strip (selected card), stack bar (hovered card, else the next).
+- **Typed routing.** `PreviewContent` distinguishes Quick Look URLs, native text sources, and unavailable previews.
+  `SafePreview` draws copied text, code, HTML, RTF, URLs, and link cards in ShakeBoard's own viewer;
+  none of those sources reaches Quick Look. Source order is RTF, plain text, HTML, then URL. RTF keeps safe formatting
+  in an aqua, white-background view; plain code uses a monospaced font. HTML is byte-scanned, links are not activated,
+  and no remote resource or attachment is loaded. HTML lookahead shares one work budget and emits the remaining input literally if that budget is exhausted. Missing, stale, retargeted, and closed loads cannot replace the
+  current preview. Copied image sidecars
+  reach Quick Look only after `RasterPreviewValidator` verifies an ordinary raster type; otherwise the panel shows
+  "Preview unavailable."
 - **Not `QLPreviewPanel`.** Probed on macOS 27.3 from an `.accessory` app: it doesn't activate ShakeBoard, but
   it's a normal-level, activating-style panel that never becomes key in an inactive app (so its own keys
   can't work, and the next click elsewhere buries it). ShakeBoard hosts a `QLPreviewView` in its own
   `PreviewPanel`: nonactivating, `canBecomeKey == false`, floating. The ShakeBoard panel the user is in keeps
   the keyboard and drives it. Trade-off: no native QL toolbar (Open With / Share / full screen).
-- **Temp files** (clip previews only; shelf files preview in place) go to
+- **Shelf files.** Finder files and unowned Shelf items still use Quick Look like Finder. ShakeBoard-owned copies of
+  remote-capable types (`html`, `htm`, `xhtml`, `mht`, `mhtml`, `svg`, `webarchive`, `webloc`) use the native viewer
+  or show unavailable instead. Their Shelf cards use generic Finder icons without invoking the system thumbnailer;
+  bookmarked originals and every other owned file keep system Quick Look thumbnails.
+
+  | macOS 27.3 probe | Remote request |
+  | --- | --- |
+  | `.html`, `.svg`, `.webarchive`, `.webloc` | Yes |
+  | `.txt`, `.md`, `.rtf`, `.eml`, `.xml`, `.csv`, `.json`, `.url` | No |
+  | Shelf thumbnail generation in the probe | Not observed |
+
+  The network control for this probe is opt-in with `SHAKEBOARD_QL_CONTROL=1`; normal test runs do not start it.
+- **Temp files** (raster clip previews only; native text reads bounded sidecars and shelf files preview in place) go to
   `$TMPDIR/ShakeBoardPreview-<pid>-<uuid>/` -- `PreviewTempDir` refuses any path inside ShakeBoard's data dir, so
   never `Shelf/` or `Clips/`. Deleted on close/retarget; the launch sweep removes dirs of dead processes.
 - Shelf click is Finder-style now: a plain click always selects exactly that chip, Command-click toggles,
   Shift-click ranges, a click on empty shelf space clears. Drag-out drags the selection (or everything
   when nothing is selected), as before.
-- Clip previews are hard links to the Clips/ sidecars (no copy), materialized off main; Clear History
+- Raster clip previews are hard links to the Clips/ sidecars (no copy), materialized off main; Clear History
   and quit close them and delete the temp dir first.

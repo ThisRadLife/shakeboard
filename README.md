@@ -55,7 +55,7 @@ ShakeBoard uses Apple Vision on your Mac to recognize text in copied and shelved
 
 ## Quick Look, editing, and transforms
 
-Press Space for Quick Look. Edit text and code without changing the original card. Turn rich text into plain text, trim whitespace, change case, format or minify JSON, and remove common tracking parameters from links.
+Press Space for Quick Look. Copied text, HTML, and RTF previews are drawn by ShakeBoard, with RTF formatting preserved. Edit text and code without changing the original card. Turn rich text into plain text, trim whitespace, change case, format or minify JSON, and remove common tracking parameters from links.
 
 <img src="site/assets/screens/edit.png" width="1100" height="174" alt="ShakeBoard editing and transforming a clipboard card">
 
@@ -119,7 +119,7 @@ The bridge has five read-only tools:
 - **`shakeboard_context` - Copies to summarize** returns a bounded batch with a total character limit.
 - **`shakeboard_stats` - History stats** returns counts and dates without clipboard content.
 
-Requests are limited to 30 per minute for each allowed client. Hidden apps and hidden cards are removed before tool results are built. Image pixels and file contents are never returned. Recognized OCR text may be returned after redaction. Every request is audited with its time, verified client, tool, outcome, and counts. The audit does not store clipboard text or search terms.
+Requests are limited to 30 per minute for each allowed client. Hidden apps and hidden cards are removed before tool results are built. Image pixels and file contents are never returned. Recognized OCR text may be returned after redaction. Every request is audited with its time, verified client, tool, outcome, and counts. The audit does not store clipboard text or search terms. Settings warns if the request log cannot be written.
 
 Redaction is best effort. It replaces recognized secret patterns before results are returned, but unfamiliar secrets can be missed. Keep AI access off when you do not need it. Use Hide from AI and app exclusions for sensitive work.
 

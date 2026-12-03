@@ -211,7 +211,7 @@ struct SettingsAlert: Identifiable, Equatable {
         case failure, notice, attentionNotice
         var needsAttention: Bool { self != .notice }
     }
-    enum Action: Equatable { case openAccessibility, installUpdate, resumeRetention }
+    enum Action: Equatable { case openAccessibility, openPasteboardSettings, installUpdate, resumeRetention }
     let id: String
     let section: SettingsSection
     let text: String
@@ -241,11 +241,13 @@ enum SettingsAlerts {
         var shelfSetAside: String? = nil
         var shelfUnreadable = false
         var capturePaused = false
+        var captureWarnings: [CaptureHealth.Warning] = []
         var migrationFailure: PerchMigration.Failure? = nil
         var migrationLegacyLeftBehind: URL? = nil
         var singleInstanceFailure: String? = nil
         var loginItemError: String? = nil
         var aiBridgeError: String? = nil      // only reported while AI access is on
+        var aiAuditWriteFailing = false       // only reported while AI access is on
         var availableUpdate: String? = nil
     }
 
@@ -356,8 +358,44 @@ enum SettingsAlerts {
             out.append(.init(id: "paused", section: .clipboard,
                              text: "Clipboard history is paused -- new copies aren't saved.", severity: .notice))
         }
+        if s.captureWarnings.contains(.pasteboardDenied) {
+            out.append(.init(
+                id: "capture-denied",
+                section: .clipboard,
+                text: "ShakeBoard can't read the clipboard because pasteboard access is set to Deny, so new copies are not being saved. Allow ShakeBoard in System Settings > Privacy & Security > Pasteboard.",
+                action: .openPasteboardSettings
+            ))
+        }
+        if s.captureWarnings.contains(.secureInput) {
+            out.append(.init(
+                id: "capture-secure-input",
+                section: .clipboard,
+                text: "ShakeBoard hasn't saved your last copies because macOS Secure Input is on (a password field or Terminal's Secure Keyboard Entry can leave it on). Close the password field or turn off Secure Keyboard Entry, then copy again."
+            ))
+        }
+        if s.captureWarnings.contains(.unstableReads) {
+            out.append(.init(
+                id: "capture-unstable",
+                section: .clipboard,
+                text: "ShakeBoard couldn't read your last few copies because the clipboard kept changing. Another app may be rewriting it. Copy again once it settles."
+            ))
+        }
+        if s.captureWarnings.contains(.oversizeImage) {
+            out.append(.init(
+                id: "capture-oversize",
+                section: .clipboard,
+                text: "The last image you copied was too large for ShakeBoard to save. Copy a smaller image or crop it, then copy again."
+            ))
+        }
         if let e = s.aiBridgeError {
             out.append(.init(id: "aibridge", section: .privacy, text: e))
+        }
+        if s.aiAuditWriteFailing {
+            out.append(.init(
+                id: "ai-audit-failed",
+                section: .privacy,
+                text: "ShakeBoard couldn't write the AI request log, so recent requests may be missing from it. Check disk space and the permissions on ShakeBoard's data folder."
+            ))
         }
         if s.shelfSaveFailed {
             out.append(.init(id: "shelfsave", section: .shelf, text: "Shelf couldn't save -- check disk space."))
@@ -484,6 +522,7 @@ final class SettingsModel: ObservableObject {
         var accessibilityTrusted: () -> Bool = { true }
         var pasteboardAccessStatus: () -> PasteboardAccessStatus = { .checkInSystemSettings }
         var openAccessibility: () -> Void = {}
+        var openPasteboardSettings: () -> Void = {}
         var stackShortcut: () -> HotKeyCombo? = { nil }
         var setStackShortcut: (HotKeyCombo?) -> Bool = { _ in false }
         var stackShortcutFailed: () -> Bool = { false }
@@ -658,6 +697,7 @@ final class SettingsModel: ObservableObject {
     func performAlertAction(_ action: SettingsAlert.Action) {
         switch action {
         case .openAccessibility: actions.openAccessibility()
+        case .openPasteboardSettings: actions.openPasteboardSettings()
         case .installUpdate: checkForUpdates()
         case .resumeRetention: actions.resumeRetention()
         }
@@ -1023,6 +1063,7 @@ private struct AlertRow: View {
         switch action {
         case .installUpdate: return "Install\u{2026}"
         case .openAccessibility: return "Open Accessibility Settings"
+        case .openPasteboardSettings: return "Open Pasteboard Settings"
         case .resumeRetention: return "Resume Normal Retention\u{2026}"
         }
     }

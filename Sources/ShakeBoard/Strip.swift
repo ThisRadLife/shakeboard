@@ -490,9 +490,9 @@ final class StripController {
             let list = (sel.count > 1 && sel.contains { $0.id == fid })
                 ? ShelfModel.inVisibleOrder(sel, like: state.sections.files) : fallback
             guard !list.isEmpty else { return }
-            let urls = list.map(\.url)
+            let contents = list.map(ShelfSafePreview.content)
             let start = list.firstIndex { $0.id == fid } ?? 0
-            ql.open(owner: .shelf, start: start) { _ in urls }
+            ql.open(owner: .shelf, start: start, contents: contents)
         }
     }
 
@@ -541,7 +541,7 @@ final class StripController {
             return true
         case kVK_LeftArrow, kVK_RightArrow:
             let delta = code == kVK_RightArrow ? 1 : -1
-            if previewShowing, !(quickLook?.isClipSession ?? true), (quickLook?.session?.urls.count ?? 0) > 1 {
+            if previewShowing, !(quickLook?.isClipSession ?? true), (quickLook?.session?.entries.count ?? 0) > 1 {
                 quickLook?.move(delta); return true
             }
             if state.cursor == nil { state.resetCursor() } else { state.step(delta) }
@@ -2328,17 +2328,20 @@ struct MediaCardChrome<Media: View, Trailing: View>: View {
 // A shelf file's picture: images fill the card (cropped), documents (PDF pages etc.) fit on a soft backdrop
 // with room for the caption, anything QuickLook can't render shows its Finder icon.
 struct CardThumbnail: View {
-    let url: URL
+    let item: ShelfItem
     let fill: Bool
     let missing: Bool
     @State private var preview: NSImage?
 
+    private var url: URL { item.url }
+    private var usesQuickLook: Bool { ShelfThumbnails.usesQuickLook(for: item) }
+
     var body: some View {
         ZStack {
             Color.primary.opacity(0.05)
-            if let preview, fill {
+            if let preview, usesQuickLook, fill {
                 Image(nsImage: preview).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
-            } else if let preview {
+            } else if let preview, usesQuickLook {
                 Image(nsImage: preview).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
                     .shadow(color: .black.opacity(0.15), radius: 1.5, y: 0.5)
                     .padding(.top, 8).padding(.bottom, 22).padding(.horizontal, 10)
@@ -2352,7 +2355,7 @@ struct CardThumbnail: View {
         .clipped()
         .opacity(missing ? 0.4 : 1)
         .task(id: url.path) {
-            guard !missing else { return }      // don't spin up QuickLook for a dead path
+            guard !missing, usesQuickLook else { return } // don't spin up QuickLook for a dead or guarded path
             let edge = CardThumbMetrics.renderEdge
             if let hit = ShelfThumbnails.cached(url, edge: edge) { preview = hit; return }
             let scale = NSScreen.main?.backingScaleFactor ?? 2
@@ -2531,7 +2534,7 @@ struct FileCard: View {
         let name = item.url.lastPathComponent
         MediaCardChrome(symbol: isImage ? "photo" : "doc", title: name, number: number, selected: selected,
                         hovered: hovered) {
-            CardThumbnail(url: item.url, fill: isImage, missing: item.missing)
+            CardThumbnail(item: item, fill: isImage, missing: item.missing)
                 .accessibilityLabel(name)
                 .accessibilityValue(item.missing ? "Missing" : "")
         } trailing: {
