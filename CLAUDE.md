@@ -322,9 +322,15 @@ All Copy/Paste Text actions create normal derived text clips and use the existin
   (no focus theft); a failed Command-Space opens Settings on Shortcuts even at login (no other way in). Dev runs
   with `PERCH_DEBUG_SHOW` stay silent. **Never remove all of these at once** -- an agent app with no icon and no
   working hotkey is unreachable short of Activity Monitor.
-- Every open (Command-Space, shake, a copied image, relaunch) calls `StripState.goHome()`: the newest copy is selected
-  and scrolled to the strip's LEFT edge (a shelf can hold ~90 files before Recent). Pinned and Shelf are a
-  scroll to the left. A shake on an already-shown strip doesn't re-home. Dev: `PERCH_DEBUG_SHOW=bigshelf` seeds 40 shelf files.
+- Every open (Command-Space, shake, a copied image, relaunch) calls `StripState.goHome()` to select and scroll to the
+  leftmost card in categories and boards, or the newest Recent copy in All when available. `homeTarget` and
+  `resetCursor()` share one rule (leftmost card for a category or board, newest Recent copy for All), so the other
+  `resetCursor()` callers -- typing a query, Escape out of a board, deleting a board, arrows/Return with no cursor, and
+  reconcile when the cursor vanished -- also land on the leftmost visible card inside a category. Clicking a filter chip
+  or pinboard chip re-homes the same way, including re-clicking the active chip; when coming from Stacks or empty results,
+  the new list finishes the pending home scroll on appear. Pinned and Shelf are a scroll to the left. A shake on an
+  already-shown strip doesn't re-home. Shelf storage is oldest-to-newest; re-adding a file makes it newest, Images/Files
+  show shelf files newest-first, and All keeps storage order. Dev: `PERCH_DEBUG_SHOW=bigshelf` seeds 40 shelf files.
 
 ### MCP bridge (`Sources/Shared/MCPCore.swift`, `AIBridge.swift`, `AIAccess.swift`, `AIRedactor.swift`)
 

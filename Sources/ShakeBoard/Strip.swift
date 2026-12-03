@@ -107,6 +107,8 @@ final class StripState: ObservableObject {
     @Published var focusSearch = 0                   // bump to put the caret in the search field
     @Published var scrollHome = 0                    // bump on every open: scroll the newest copy to the left edge
     var homing = false                               // a home scroll is pending: the cursor's own scroll stands down
+    private(set) var homingGeneration = 0
+    var homingSafetyDelay: TimeInterval = 0.5
     @Published var editing: EditSession?             // Cmd-E draft (survives the strip hiding; Esc drops it)
     @Published var editSaving = false                // a save is in flight: repeats are ignored
     @Published var renamingBoardID: UUID?
@@ -169,35 +171,44 @@ final class StripState: ObservableObject {
         UTType(filenameExtension: item.url.pathExtension.lowercased())?.conforms(to: .image) ?? false
     }
 
-    // Default cursor: the newest copy (what Paste-style strips select), else the first card.
+    // Default cursor is the leftmost card in categories and boards, or the newest Recent copy in All when available.
     func resetCursor() {
-        let s = sections
-        cursor = board != nil ? s.order.first : (s.recent.first.map { .clip($0.id) } ?? s.order.first)
+        cursor = homeTarget
     }
     /// Every open (Command-Space, shake, a copied image, relaunch): select the newest copy and scroll it to the
     /// strip's left edge. A crowded shelf can hold ~90 files before Recent -- opening at the start
     /// buried the newest copy screens away.
     func goHome() {
         homing = true
+        homingGeneration &+= 1
+        let generation = homingGeneration
         resetCursor()
         scrollHome += 1
-        // Safety: if the card list isn't on screen to finish the home scroll, don't mute cursor scrolling forever.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.homing = false }
+        // Safety: scoped to its own goHome so an older timer cannot end a newer home. If the card list isn't on
+        // screen to finish the home scroll, don't mute cursor scrolling forever.
+        DispatchQueue.main.asyncAfter(deadline: .now() + homingSafetyDelay) { [weak self] in
+            self?.endHoming(generation: generation)
+        }
     }
-    /// The card an open scrolls to: the newest copy, else the first card.
+    func endHoming(generation: Int) {
+        if generation == homingGeneration { homing = false }
+    }
+    /// The card an open scrolls to is the leftmost in categories and boards. All prefers the newest Recent copy.
     var homeTarget: CardID? {
         let s = sections
-        return board != nil ? s.order.first : (s.recent.first.map { .clip($0.id) } ?? s.order.first)
+        if board != nil || filter != .all { return s.order.first }
+        return s.recent.first.map { .clip($0.id) } ?? s.order.first
     }
     func selectFilter(_ selected: StripFilter) {
         board = nil
         filter = selected
-        resetCursor()
+        // A filter or pinboard chip click re-homes like an open, even when the cursor does not change.
+        goHome()
     }
     func toggleBoard(_ id: UUID) {
         board = board == id ? nil : id
         if board != nil { filter = .all }
-        resetCursor()
+        goHome()
     }
     func reconcile() {
         if let board, pins.store.board(board) == nil { self.board = nil }
@@ -474,7 +485,9 @@ final class StripController {
             let shelf = state.shelf
             // A multi-selection that includes this file previews as a list starting here.
             let sel = shelf.items.filter { shelf.selected.contains($0.id) && !$0.missing }
-            let list = (sel.count > 1 && sel.contains { $0.id == fid }) ? sel : shelf.items.filter { $0.id == fid && !$0.missing }
+            let fallback = shelf.items.filter { $0.id == fid && !$0.missing }
+            let list = (sel.count > 1 && sel.contains { $0.id == fid })
+                ? ShelfModel.inVisibleOrder(sel, like: state.sections.files) : fallback
             guard !list.isEmpty else { return }
             let urls = list.map(\.url)
             let start = list.firstIndex { $0.id == fid } ?? 0
@@ -1394,11 +1407,20 @@ struct StripView: View {
             // is the first thing you see; Pinned and Shelf are a scroll to the left. Deferred one turn so the
             // panel and the card list have laid out (scrollTo on an unlaid-out list silently does nothing).
             .onChange(of: state.scrollHome) { _, _ in
-                DispatchQueue.main.async {
-                    if let target = state.homeTarget { proxy.scrollTo(target, anchor: .leading) }
-                    state.homing = false
-                }
+                finishHomeScroll(proxy)
             }
+            // Stacks or an empty result has no card list to receive the bump; a new list finishes the pending home.
+            .onAppear {
+                if state.homing { finishHomeScroll(proxy) }
+            }
+        }
+    }
+
+    private func finishHomeScroll(_ proxy: ScrollViewProxy) {
+        let generation = state.homingGeneration
+        DispatchQueue.main.async {
+            if let target = state.homeTarget { proxy.scrollTo(target, anchor: .leading) }
+            state.endHoming(generation: generation)
         }
     }
 
@@ -1455,7 +1477,7 @@ struct StripView: View {
         .fixedSize()
         .foregroundStyle(dropAccent)
         .padding(.leading, 4).padding(.trailing, 3).frame(height: 12)
-        .overlay(DragOutHandle(urls: { shelf.dragURLs() }))
+        .overlay(DragOutHandle(urls: { shelf.dragURLs(ordered: state.sections.files) }))
         .help(shelf.selected.isEmpty ? "Drag ALL shelf files out (Claude, Finder, terminal...)" : "Drag the selected files out")
     }
 
@@ -1631,7 +1653,8 @@ struct StripView: View {
             .onTapGesture {
                 let mods = StripClickFlags.current()
                 if !mods.contains(.command) && !mods.contains(.shift) { state.picks.clear() }
-                shelf.click(item, command: mods.contains(.command), shift: mods.contains(.shift))
+                shelf.click(item, command: mods.contains(.command), shift: mods.contains(.shift),
+                            visible: state.sections.files)
                 if !item.missing { state.cursor = id }
             }
             .onHover { inside in

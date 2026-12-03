@@ -191,7 +191,7 @@ final class ShelfModel: ObservableObject {
     }
 
     // Add URLs to the shelf. `owned` is true when ShakeBoard made the copy (shared/promise ingest). Dedup by
-    // resolved path: a duplicate add moves the existing chip to the front (visible feedback) instead of
+    // resolved path: a duplicate add makes the existing chip the newest (the append side) instead of
     // silently no-op'ing or double-shelving; new items append. (P1-3)
     // Returns how many of `urls` are on the shelf afterwards (new or already present) -- callers that made
     // a file for the shelf use it to roll that file back when the add didn't land (bookmark failure).
@@ -208,7 +208,7 @@ final class ShelfModel: ObservableObject {
         for url in urls {
             let key = Self.pathKey(url)
             if let idx = items.firstIndex(where: { Self.pathKey($0.url) == key }) {
-                if idx != 0 { let existing = items.remove(at: idx); items.insert(existing, at: 0) }
+                if idx != items.index(before: items.endIndex) { items.append(items.remove(at: idx)) }
                 changed = true; landed += 1
                 continue
             }
@@ -259,12 +259,14 @@ final class ShelfModel: ObservableObject {
     // silently turn the next drag into "drag everything"); Command-click is the only toggle; Shift-click
     // selects the range from the last clicked chip; a click on empty shelf space clears (selectOnly(nil)).
     // Missing chips are never selected.
-    func click(_ item: ShelfItem, command: Bool, shift: Bool) {
+    func click(_ item: ShelfItem, command: Bool, shift: Bool, visible: [ShelfItem]? = nil) {
         guard !item.missing else { return }
         if command { toggleSelect(item); return }
+        let rangeItems = visible ?? items
         if shift, let anchor = selectionAnchor,
-           let a = items.firstIndex(where: { $0.id == anchor }), let b = items.firstIndex(where: { $0.id == item.id }) {
-            selected = Set(items[min(a, b)...max(a, b)].filter { !$0.missing }.map(\.id))
+           let a = rangeItems.firstIndex(where: { $0.id == anchor }),
+           let b = rangeItems.firstIndex(where: { $0.id == item.id }) {
+            selected = Set(rangeItems[min(a, b)...max(a, b)].filter { !$0.missing }.map(\.id))
             return
         }
         selected = [item.id]
@@ -276,9 +278,14 @@ final class ShelfModel: ObservableObject {
     }
     // Drag payload: the selected items, or ALL items when nothing is selected -- each resolved to a
     // real, Claude-friendly file URL (HEIC->JPEG, optional downscale). Computed at drag start.
-    func dragURLs() -> [URL] {
+    func dragURLs(ordered visible: [ShelfItem] = []) -> [URL] {
         let chosen = selected.isEmpty ? items : items.filter { selected.contains($0.id) }
-        return chosen.compactMap { dragURL(for: $0) }
+        return Self.inVisibleOrder(chosen, like: visible).compactMap { dragURL(for: $0) }
+    }
+    static func inVisibleOrder(_ chosen: [ShelfItem], like visible: [ShelfItem]) -> [ShelfItem] {
+        var remaining = Dictionary(chosen.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let visibleItems = visible.compactMap { remaining.removeValue(forKey: $0.id) }
+        return visibleItems + chosen.compactMap { remaining.removeValue(forKey: $0.id) }
     }
     func dragURL(for item: ShelfItem) -> URL? {
         guard !item.missing else { return nil }
@@ -2051,7 +2058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (i, src) in clipStore.imageURLs(for: clip).enumerated() {   // multi-image copies shelve each image
             guard let data = try? Data(contentsOf: src) else { continue }
             if let existing = ownedShelfItem(matching: data) {
-                model.add([existing.url], owned: true)   // already there: bump it to the front, don't duplicate
+                model.add([existing.url], owned: true)   // already there: make it the newest, don't duplicate
                 ocrService.reuseOCR(from: clip, imageIndex: i, for: existing)
                 landedAny = true
                 continue
