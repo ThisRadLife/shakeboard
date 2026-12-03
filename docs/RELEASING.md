@@ -3,6 +3,11 @@
 Releases are built, Developer ID signed, notarized, stapled, and packaged by the protected tag-only GitHub Actions
 workflow. The workflow creates a draft GitHub release; a maintainer reviews and publishes it.
 
+Before signing, the workflow runs tests without secrets, requires the tag commit to equal the fetched master tip, and
+requires the build number to exceed every previous release tag. The publisher separately requires the build number to
+exceed every appcast version and verifies the new appcast signature against the app's `SUPublicEDKey` before committing
+or pushing anything.
+
 The release and CI workflows pin Tuist 4.202.0. When updating it, bump Tuist together with Xcode and replace the
 pinned SHA-256 with the new value from that Tuist release's `SHASUMS256.txt`.
 
@@ -74,13 +79,11 @@ without a separate key-rotation release signed by the old key.
 
 ## One-time GitHub Pages setup
 
-Run `scripts/publish-site.sh` once to create the `gh-pages` branch. Then in repository Settings > Pages choose
-**Deploy from a branch**, branch **gh-pages**, folder **/(root)**. Alternatively, configure Pages with the CLI:
+The `gh-pages` branch already exists, and GitHub Pages deploys it from **/(root)**. Verify the current read-only Pages
+source with:
 
 ```bash
-gh api -X POST repos/ThisRadLife/shakeboard/pages \
-  -f 'source[branch]=gh-pages' \
-  -f 'source[path]=/'
+gh api repos/ThisRadLife/shakeboard/pages --jq .source
 ```
 
 After publishing the first appcast, confirm that `https://thisradlife.github.io/shakeboard/appcast.xml` is served over
@@ -103,27 +106,46 @@ the branch's root `appcast.xml` byte-for-byte. It also preserves a root `CNAME`,
 `.nojekyll` exists. It refuses uncommitted `site/` changes and any `appcast.xml` placed under `site/`. Review the
 printed change summary before confirming; use `--dry-run` to stop before committing or pushing.
 
-For the first publication, the script creates `gh-pages`. Enable GitHub Pages afterward in **Settings > Pages** using
-**Deploy from a branch**, branch **gh-pages**, folder **/(root)**, or use the `gh api` command in the one-time setup
-section above. The first site publish must happen before the first `scripts/publish-appcast.sh` run so the appcast
-publisher can safely add the update feed to the shared branch.
+The site and appcast publishers share the existing `gh-pages` branch. `scripts/publish-appcast.sh` refuses to run if
+that branch is missing.
 
 ## Release flow
 
-1. Bump `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `Project.swift` before tagging. The release workflow
-   fails if `MARKETING_VERSION` does not match the tag.
+1. Bump `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `Project.swift` before tagging. The build number must be
+   strictly greater than the previous release's build number and every `sparkle:version` in the appcast. A first
+   release passes when there is nothing to compare. The release workflow fails if `MARKETING_VERSION` does not match
+   the tag.
 2. Move the relevant entries in `CHANGELOG.md` from **Unreleased** into a `X.Y.Z` release section.
 3. Generate the project and run the full test suite described in [`CONTRIBUTING.md`](../CONTRIBUTING.md).
 4. Commit the release metadata with a DCO sign-off.
 5. Create an annotated tag: `git tag vX.Y.Z -m "ShakeBoard X.Y.Z"`.
-6. Push the tag: `git push origin vX.Y.Z`.
+6. Push the tag to the public release repository. Do not assume `origin` is that repository: a maintainer's
+   checkout may have a different `origin`, while releases belong in the public `ThisRadLife/shakeboard` repository.
+   Confirm the public repository and master tip before pushing:
+
+    ```bash
+    PUBLIC_REPO=https://github.com/ThisRadLife/shakeboard.git
+    gh repo view ThisRadLife/shakeboard --json visibility,url
+    git ls-remote "$PUBLIC_REPO" refs/heads/master
+    git rev-parse HEAD
+    ```
+
+   The `ls-remote` SHA and the `rev-parse` SHA must be identical, and the repository must report `PUBLIC`. Stop here if
+   they differ (see "If master moves before the release runs"). Only then push and verify the tag:
+
+    ```bash
+    git push "$PUBLIC_REPO" refs/tags/vX.Y.Z
+    git ls-remote --tags "$PUBLIC_REPO" vX.Y.Z "vX.Y.Z^{}"
+    ```
+
+   The peeled `^{}` line must equal the release commit. The release tag must exist on the public repository only.
 7. Approve the protected `release` environment deployment when GitHub prompts for review.
 8. Wait for the release workflow to sign and notarize the app and DMG and create a draft GitHub release.
 9. Review the workflow log, draft notes, attached `ShakeBoard-X.Y.Z.dmg`, and `.sha256` file. Download the DMG and verify
    installation and first launch on a clean test Mac.
 10. Publish the draft release.
-11. Before the first-ever appcast publication, publish the website with `scripts/publish-site.sh` to create the shared
-    `gh-pages` branch. For later releases, publish the site first whenever the release includes website changes.
+11. If the release includes website changes, publish them first with `scripts/publish-site.sh`; it preserves the
+    appcast on the existing shared `gh-pages` branch.
 12. On Brad's release Mac, publish the signed update entry from the repository root:
 
     ```bash
@@ -131,8 +153,12 @@ publisher can safely add the update feed to the shared branch.
     ```
 
     The script downloads the published DMG and `.sha256`, verifies the checksum, notarization staple, and Gatekeeper
-    assessment, downloads and verifies Sparkle 2.10.1, and runs `sign_update`. `sign_update` reads the EdDSA private key
-    directly from the login Keychain. The script reads both bundle versions from the app inside the mounted DMG,
+    assessment, downloads and verifies Sparkle 2.10.1, and checks that the DMG build number is strictly greater than
+    every existing appcast version before invoking `sign_update`. `sign_update` reads the EdDSA private key directly
+    from the login Keychain. The script then uses a small CryptoKit tool compiled by `swiftc` to verify the signature
+    against the `SUPublicEDKey` read from the app inside the DMG, so Xcode command line tools are required on the release
+    Mac. A mismatch aborts before any commit or push. This proves that the Keychain key matches the key in the app being
+    published; the first real `--dry-run` proves compatibility with Sparkle's real `sign_update` output. The script
     prepends the release to the RSS appcast while retaining older items, validates the XML, and prints the exact
     `gh-pages` diff. It commits and pushes only after a `y/N` confirmation. Use `--yes` only for an already reviewed
     unattended invocation.
@@ -159,6 +185,15 @@ scripts/publish-appcast.sh --dry-run vX.Y.Z
 
 The dry run writes `/tmp/ShakeBoard-appcast-X.Y.Z.xml`. It still downloads, verifies, mounts, and signs the published
 DMG, so it requires the maintainer's Keychain key; it never touches `main` or `master`.
+
+## If master moves before the release runs
+
+The workflow refuses a release tag whose commit is not exactly the fetched master tip. To recover, delete the failed
+tag from the public repository and locally, land or hold the master change, re-run the version and test checks, create
+a new tag at the new tip, and push that new tag. Do not force-move a tag. Hold merges to master between tagging and the
+workflow passing its first gate.
+
+This gate is checked once at job start. The released artifacts are always built from the tagged commit.
 
 ## Local fallback
 
@@ -217,7 +252,11 @@ the `updateChoiceMade` preference records whether ShakeBoard's own question has 
 ## Security notes
 
 - Release secrets are scoped to the protected `release` environment and never reach fork pull requests.
+- The release workflow test step runs before secret-using steps and has no access to release secrets.
 - The release workflow must remain tag-only. Never add `pull_request` or `pull_request_target` to it.
+- All actions in both workflows are pinned to full commit SHAs. To update a pin, look up the tag with read-only
+  `gh api repos/OWNER/REPO/git/ref/tags/TAG`; if it is an annotated tag, dereference its target, then update the SHA and
+  the version comment together.
 - Do not place signing or notarization material in artifacts, caches, generated projects, logs, or release assets.
 - Do not add the Sparkle EdDSA private key to CI. CI uploads only the notarized DMG and its SHA-256 file; appcast
   signing and publication happen locally after the GitHub release is public.

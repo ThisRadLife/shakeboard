@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ "${1-}" == "--verify" ]]; then
+  exit 0
+fi
+if [[ "${1-}" == "-dv" && "${2-}" == "--verbose=4" && $# == 3 ]]; then
+  printf 'Identifier=com.thisradlife.shakeboard\n' >&2
+  printf 'TeamIdentifier=DQ9FW5YXUQ\n' >&2
+  exit 0
+fi
+exit 99
+

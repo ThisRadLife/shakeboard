@@ -1,0 +1,67 @@
+#!/bin/bash
+set -euo pipefail
+
+printf '%s\n' "$*" >> "$FAKE_LOG_DIR/gh.calls"
+
+unexpected() {
+  printf '%s\n' "$*" >> "$FAKE_LOG_DIR/gh.unexpected"
+  exit 99
+}
+
+if (( $# == 9 )) \
+  && [[ "$1" == "release" && "$2" == "view" && "$4" == "-R" \
+    && "$5" == "$FAKE_EXPECTED_REPO" && "$3" == "$FAKE_EXPECTED_TAG" \
+    && "$6" == "--json" && "$8" == "--jq" ]]; then
+  case "$7" in
+    isDraft) [[ "$9" == ".isDraft" ]] || unexpected "$@"; printf 'false\n' ;;
+    isPrerelease) [[ "$9" == ".isPrerelease" ]] || unexpected "$@"; printf 'false\n' ;;
+    name) [[ "$9" == ".name" ]] || unexpected "$@"; printf 'ShakeBoard %s\n' "${3#v}" ;;
+    publishedAt) [[ "$9" == ".publishedAt" ]] || unexpected "$@"; printf '2026-11-30T12:00:00Z\n' ;;
+    *) unexpected "$@" ;;
+  esac
+  exit 0
+fi
+
+if (( $# == 7 )) \
+  && [[ "$1" == "repo" && "$2" == "view" && "$4" == "--json" \
+    && "$3" == "$FAKE_EXPECTED_REPO" && "$5" == "visibility" \
+    && "$6" == "--jq" && "$7" == ".visibility" ]]; then
+  printf 'PUBLIC\n'
+  exit 0
+fi
+
+if (( $# >= 9 )) \
+  && [[ "$1" == "release" && "$2" == "download" && "$4" == "-R" \
+    && "$6" == "-D" ]]; then
+  TAG="$3"
+  REPO="$5"
+  DESTINATION="$7"
+  shift 7
+  PATTERNS=()
+  while (( $# > 0 )); do
+    if (( $# < 2 )) || [[ "$1" != "-p" ]]; then
+      unexpected release download "$TAG" -R "$REPO" -D "$DESTINATION" "$@"
+    fi
+    PATTERNS+=("$2")
+    shift 2
+  done
+  if [[ "$REPO" == "sparkle-project/Sparkle" \
+    && "$TAG" == "2.10.1" \
+    && "${#PATTERNS[@]}" == "1" \
+    && "${PATTERNS[0]}" == "Sparkle-2.10.1.tar.xz" ]]; then
+    cp "$FAKE_SPARKLE_ARCHIVE" "$DESTINATION/${PATTERNS[0]}"
+    exit 0
+  fi
+  if [[ "$REPO" == "$FAKE_EXPECTED_REPO" \
+    && "$TAG" == "$FAKE_EXPECTED_TAG" \
+    && "${#PATTERNS[@]}" == "2" \
+    && "${PATTERNS[0]}" == "ShakeBoard-1.0.0.dmg" \
+    && "${PATTERNS[1]}" == "ShakeBoard-1.0.0.dmg.sha256" ]]; then
+    cp "$FAKE_RELEASE_DIR/${PATTERNS[0]}" "$DESTINATION/${PATTERNS[0]}"
+    cp "$FAKE_RELEASE_DIR/${PATTERNS[1]}" "$DESTINATION/${PATTERNS[1]}"
+    exit 0
+  fi
+fi
+
+unexpected "$@"
+
