@@ -72,6 +72,11 @@ struct EditSession: Equatable {
 }
 
 @MainActor
+final class StripHover: ObservableObject {
+    @Published var id: CardID?
+}
+
+@MainActor
 final class StripState: ObservableObject {
     let shelf: ShelfModel
     let store: ClipStore
@@ -99,7 +104,11 @@ final class StripState: ObservableObject {
     // The keyboard cursor (Return / Space / 1-9 act on it). A card ID, not an index, so a new copy landing
     // at the front never moves it onto a different card.
     @Published var cursor: CardID? { didSet { if cursor != oldValue { onCursorChanged?() } } }
-    @Published var hovered: CardID?
+    let hover = StripHover()
+    var hovered: CardID? {
+        get { hover.id }
+        set { if hover.id != newValue { hover.id = newValue } }
+    }
     // Copies picked with Command-click / Shift-click, in click order (the order Send to Stack uses).
     @Published var picks = ClipPicks()
     @Published var notice: String?
@@ -1212,6 +1221,19 @@ final class TransformMenuTarget: NSObject {
 
 // MARK: - View
 
+// Hover changes on every pointer move across a card. The strip body must not re-run for it, so each card
+// tracks only "am I the hovered card" itself and re-renders alone (never subscribes through StripState).
+private struct HoverScoped<Content: View>: View {
+    let hover: StripHover
+    let id: CardID
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovered = false
+    var body: some View {
+        content(hovered)
+            .onReceive(hover.$id.map { $0 == id }.removeDuplicates()) { hovered = $0 }
+    }
+}
+
 struct StripView: View {
     @ObservedObject var state: StripState
     @ObservedObject var stack: PasteStack
@@ -1614,11 +1636,13 @@ struct StripView: View {
         let id = CardID.clip(clip.id)
         let pinned = state.pins.isPinned(clip.id)
         let memberships = state.pins.store.boards(containing: clip.id)
-        return ClipCard(clip: clip, kind: state.kind(of: clip), head: state.heads[clip.id], store: state.store,
-                        dragAll: Self.isMulti(clip) ? { [state] in
-                            StripExport.files(for: clip, kind: state.kind(of: clip), store: state.store) } : nil,
-                        number: number(id, order), selected: state.cursor == id || state.picks.contains(clip.id), pinned: pinned,
-                        hovered: state.hovered == id)
+        return HoverScoped(hover: state.hover, id: id) { hovered in
+            ClipCard(clip: clip, kind: state.kind(of: clip), head: state.heads[clip.id], store: state.store,
+                     dragAll: Self.isMulti(clip) ? { [state] in
+                         StripExport.files(for: clip, kind: state.kind(of: clip), store: state.store) } : nil,
+                     number: number(id, order), selected: state.cursor == id || state.picks.contains(clip.id), pinned: pinned,
+                     hovered: hovered)
+        }
             .overlay(alignment: .topTrailing) {
                 if let b = stack.badge(for: clip.id) {
                     Text(b.text).font(.system(size: 8, weight: .bold))
@@ -1764,10 +1788,12 @@ struct StripView: View {
     private func fileCard(_ item: ShelfItem, order: [CardID]) -> some View {
         let id = CardID.file(item.id)
         let shelf = state.shelf
-        return FileCard(item: item, number: number(id, order),
-                        selected: state.cursor == id || shelf.selected.contains(item.id),
-                        hovered: state.hovered == id, isImage: StripState.isImageFile(item),
-                        onRemove: { controller.requestShelfRemoval(item) })
+        return HoverScoped(hover: state.hover, id: id) { hovered in
+            FileCard(item: item, number: number(id, order),
+                     selected: state.cursor == id || shelf.selected.contains(item.id),
+                     hovered: hovered, isImage: StripState.isImageFile(item),
+                     onRemove: { controller.requestShelfRemoval(item) })
+        }
             .id(id)
             .onTapGesture(count: 2) { if !item.missing { controller.openFile(item) } }
             .onTapGesture {

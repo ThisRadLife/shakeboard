@@ -159,7 +159,8 @@ final class ShelfModel: ObservableObject {
     @Published var hovering = false
     @Published var selected: Set<UUID> = []
     // Chip under the pointer -- Space previews it (QuickLook.swift). Not persisted.
-    @Published var hoveredID: UUID? = nil
+    // Plain storage avoids publishing the entire shelf for hover-only Quick Look state.
+    var hoveredID: UUID? = nil
     private var selectionAnchor: UUID?
     @Published var reduceOnDrag: Bool {
         didSet { defaults.set(reduceOnDrag, forKey: "reduceOnDrag") }
