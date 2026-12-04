@@ -85,12 +85,14 @@ final class StripState: ObservableObject {
     private let exportRegistry: StripExportRegistry?
 
     // A new search or filter drops the picks: Send to Stack only ever sends cards you can see.
-    @Published var query = "" { didSet { if query != oldValue { picks.clear(); onQueryChanged?() } } }
+    @Published var query = "" {
+        didSet { if query != oldValue { clearPicksIfNeeded(); onQueryChanged?() } }
+    }
     @Published var filter: StripFilter = .all {
         didSet {
             guard filter != oldValue else { return }
-            if filter != .all { board = nil }
-            picks.clear(); onQueryChanged?()
+            if filter != .all, board != nil { board = nil }
+            clearPicksIfNeeded(); onQueryChanged?()
         }
     }
     // A board is a view mode beside the kind filters. Its cards keep the board's persisted order.
@@ -98,7 +100,7 @@ final class StripState: ObservableObject {
         didSet {
             guard board != oldValue else { return }
             if board != nil, filter != .all { filter = .all }
-            picks.clear(); onQueryChanged?()
+            clearPicksIfNeeded(); onQueryChanged?()
         }
     }
     // The keyboard cursor (Return / Space / 1-9 act on it). A card ID, not an index, so a new copy landing
@@ -184,7 +186,18 @@ final class StripState: ObservableObject {
     func file(_ id: UUID) -> ShelfItem? { shelf.items.first { $0.id == id } }
 
     func dismissTransientPrompts() {
-        pendingShelfRemoval = nil
+        if pendingShelfRemoval != nil {
+            pendingShelfRemoval = nil
+        }
+    }
+
+    func prepareForSummon(notice newNotice: String?) {
+        if !query.isEmpty { query = "" }
+        if board != nil { board = nil }
+        if filter != .all { filter = .all }
+        clearPicksIfNeeded()
+        if notice != newNotice { notice = newNotice }
+        if !summoned { summoned = true }
     }
 
     nonisolated static func isImageFile(_ item: ShelfItem) -> Bool {
@@ -193,7 +206,10 @@ final class StripState: ObservableObject {
 
     // Default cursor is the leftmost card in categories and boards, or the newest Recent copy in All when available.
     func resetCursor() {
-        cursor = homeTarget
+        let target = homeTarget
+        if cursor != target {
+            cursor = target
+        }
     }
     /// Every open (Command-Space, shake, a copied image, relaunch): select the newest copy and scroll it to the
     /// strip's left edge. A crowded shelf can hold ~90 files before Recent -- opening at the start
@@ -216,7 +232,9 @@ final class StripState: ObservableObject {
         homing = true
         homingGeneration &+= 1
         let generation = homingGeneration
-        cursor = target
+        if cursor != target {
+            cursor = target
+        }
         scrollHome += 1
         DispatchQueue.main.asyncAfter(deadline: .now() + homingSafetyDelay) { [weak self] in
             self?.endHoming(generation: generation)
@@ -235,15 +253,20 @@ final class StripState: ObservableObject {
         return s.recent.first.map { .clip($0.id) } ?? s.order.first
     }
     func selectFilter(_ selected: StripFilter) {
-        board = nil
-        filter = selected
+        if board != nil { board = nil }
+        if filter != selected { filter = selected }
         // A filter or pinboard chip click re-homes like an open, even when the cursor does not change.
         goHome()
     }
     func toggleBoard(_ id: UUID) {
         board = board == id ? nil : id
-        if board != nil { filter = .all }
         goHome()
+    }
+
+    private func clearPicksIfNeeded() {
+        if picks != ClipPicks() {
+            picks.clear()
+        }
     }
     func reconcile() {
         if let board, pins.store.board(board) == nil { self.board = nil }
@@ -1238,6 +1261,7 @@ struct StripView: View {
     @ObservedObject var state: StripState
     @ObservedObject var stack: PasteStack
     let controller: StripController
+    var onHomeApplied: (Int) -> Void = { _ in }
     var onGear: () -> Void = { }
     var onStack: () -> Void = { }
     @FocusState private var searchFocused: Bool
@@ -1563,6 +1587,7 @@ struct StripView: View {
                 proxy.scrollTo(target, anchor: .leading)
             }
             state.endHoming(generation: generation)
+            onHomeApplied(generation)
         }
     }
 
