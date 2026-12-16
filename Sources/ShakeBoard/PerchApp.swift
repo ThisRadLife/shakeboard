@@ -232,8 +232,11 @@ final class ShelfModel: ObservableObject {
         for url in urls {
             let key = Self.pathKey(url)
             if let idx = items.firstIndex(where: { Self.pathKey($0.url) == key }) {
-                if idx != items.index(before: items.endIndex) { items.append(items.remove(at: idx)) }
-                changed = true; landed += 1
+                if idx != items.index(before: items.endIndex) {
+                    items.append(items.remove(at: idx))
+                    changed = true
+                }
+                landed += 1
                 continue
             }
             guard let bm = try? url.bookmarkData() else { continue }
@@ -253,10 +256,12 @@ final class ShelfModel: ObservableObject {
     func remove(_ item: ShelfItem) {
         deleteOwnedCopy(item)
         ShelfThumbnails.invalidate(item.url)   // don't let a later file at this path show a stale preview
+        FileSizeCache.shared.invalidate(url: item.url)
         items.removeAll { $0.id == item.id }; selected.remove(item.id); save()
     }
     func clear() {
         for item in items { deleteOwnedCopy(item); ShelfThumbnails.invalidate(item.url) }
+        FileSizeCache.shared.invalidateAll()
         items.removeAll(); selected.removeAll(); save()
     }
 
@@ -1109,6 +1114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) lazy var clipPins = ClipPins(store: pinboards)
     private(set) lazy var stripState: StripState = {
         let st = StripState(shelf: model, store: clipStore, pins: clipPins, ocr: ocrService)
+        st.isVisible = false
         // Copied images already land on the shelf as files -- don't show them twice.
         st.hideImageClips = { [weak self] in self?.addImagesToShelf ?? false }
         return st
@@ -1528,6 +1534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Passive reveal (shake, a copied image, a share): shown but NOT key, auto-hides.
     private func reveal(byShake: Bool = false, newShelfImage: UUID? = nil) {
         guard panel != nil else { pendingReveal = true; return }
+        stripState.isVisible = true
         if !shelfShown { stripState.dismissTransientPrompts() }
         if !byShake && !shelfShown { shakeToggle.reset() }   // a copy/share opened it, not a shake
         if stripState.summoned { return }            // already up and in use
@@ -1553,6 +1560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // app you were in. The panel is nonactivating, so that app stays frontmost the whole time.
     func summonStrip(notice: String? = nil) {
         guard let panel else { pendingReveal = true; return }
+        stripState.isVisible = true
         stripState.dismissTransientPrompts()
         shakeToggle.reset()   // Command-Space owns it now: a shake won't close it
         cancelHide()
@@ -1605,6 +1613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // orderFrontRegardless never activates ShakeBoard or steals focus from the app the user is working in.
     private func showPanel() {
         guard let panel else { return }
+        stripState.isVisible = true
         let wasFullyShown = shelfShown && panel.isVisible && panel.alphaValue > 0.99
         shelfShown = true
         visibilityToken += 1
@@ -1684,6 +1693,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 panel.orderOut(nil)
                 panel.alphaValue = 1
+                self.stripState.isVisible = false
                 self.stackBar?.suppressed = false
             }
         }
@@ -1960,6 +1970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return [] }
             return Set(PerchPrefs(defaults: self.defaults).ignoredApps)
         }
+        monitor.allowDuplicateRepeats = { [weak self] in self?.pasteStack.collectingID != nil }
         ClipboardWriter.monitor = monitor
         monitor.onCapture = { [weak self, weak monitor] captured in
             // The stack collecting when the copy was SEEN gets it, even if collecting moves while it's saved.
@@ -2511,7 +2522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .none
     }
     private func ownedShelfItem(matching data: Data) -> ShelfItem? {
-        for item in model.items where item.ownedCopy && !item.missing && item.url.pathExtension.lowercased() == "png" {
+        for item in model.items.reversed() where item.ownedCopy && !item.missing && item.url.pathExtension.lowercased() == "png" {
             let size = (try? item.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
             guard size == data.count, let other = try? Data(contentsOf: item.url) else { continue }
             if other == data { return item }
@@ -2675,7 +2686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             clipStore.maxAge = p.historyMaxAge
             clipStore.prune()
         }
-        stripState.objectWillChange.send()   // images-to-shelf changes which cards Recent shows
+        stripState.invalidateSections()   // images-to-shelf changes which cards Recent shows
         refreshSettings(full: settingsWindow.isOpen)
     }
 

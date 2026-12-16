@@ -6,6 +6,7 @@
 import XCTest
 import AppKit
 import Carbon
+import Combine
 @testable import ShakeBoard
 
 @MainActor
@@ -445,5 +446,58 @@ final class StripControllerTests: XCTestCase {
         XCTAssertTrue(provider.canLoadObject(ofClass: NSURL.self), "several links drag as one file, not just the first URL")
         XCTAssertEqual(provider.suggestedName, lf[0].lastPathComponent)
         StripExport.clear()
+    }
+
+    func testStripState_hiddenPanelSuppressesUpdatesUntilVisible() {
+        let (strip, _) = makeStrip()
+        let state = strip.state
+        state.isVisible = false
+
+        var notifications = 0
+        let bag = state.objectWillChange.sink { notifications += 1 }
+        defer { _ = bag }
+
+        _ = ingest(state.store, [[textRep("background copy")]])
+        spin(0.05)
+        XCTAssertEqual(notifications, 0, "hidden strip must not emit objectWillChange on background captures")
+
+        state.isVisible = true
+        XCTAssertEqual(notifications, 1, "showing strip must flush pending changes once")
+        XCTAssertEqual(state.sections.recent.count, 1)
+    }
+
+    func testStripState_sectionsMemoizationInvalidatesOnStateChanges() {
+        let (strip, _) = makeStrip()
+        let state = strip.state
+        let a = ingest(state.store, [[textRep("alpha")]])
+        let b = ingest(state.store, [[textRep("beta")]])
+        XCTAssertEqual(state.sections.recent.map(\.id), [b.id, a.id])
+
+        state.query = "alpha"
+        XCTAssertEqual(state.sections.recent.map(\.id), [a.id])
+
+        state.query = ""
+        state.pins.toggle(a.id)
+        XCTAssertEqual(state.sections.pinned.map(\.id), [a.id])
+        XCTAssertEqual(state.sections.recent.map(\.id), [b.id])
+    }
+
+    func testFileSizeCache_cachesAndInvalidates() async throws {
+        let f = tmp.appendingPathComponent("sized.bin")
+        try Data(repeating: 0x41, count: 2048).write(to: f)
+        FileSizeCache.shared.invalidateAll()
+        XCTAssertNil(FileSizeCache.shared.cached(for: f))
+
+        let first = await FileSizeCache.shared.load(for: f)
+        XCTAssertFalse(first.isEmpty)
+        XCTAssertEqual(FileSizeCache.shared.cached(for: f), first)
+
+        FileSizeCache.shared.invalidate(url: f)
+        XCTAssertNil(FileSizeCache.shared.cached(for: f))
+
+        let second = await FileSizeCache.shared.load(for: f)
+        XCTAssertEqual(second, first)
+        FileSizeCache.shared.invalidateAll()
+        XCTAssertNil(FileSizeCache.shared.cached(for: f))
     }
 }

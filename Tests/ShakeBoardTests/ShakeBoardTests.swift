@@ -7,6 +7,7 @@
 //
 
 import XCTest
+import Combine
 @testable import ShakeBoard
 // ShareViewController.swift is compiled into this test target directly (a unit-test bundle can't depend
 // on an app extension), so its internal sanitizer is reachable without an import.
@@ -311,5 +312,24 @@ final class ShakeBoardTests: XCTestCase {
         XCTAssertGreaterThan(Limits.maxHandoffFiles, 0)
         XCTAssertEqual(Limits.maxIngestFileBytes, 4 * 1024 * 1024 * 1024, "4 GiB ingest cap")
         XCTAssertGreaterThan(Limits.optimizerCacheEntries, 0, "the drag cache must be bounded, not unbounded")
+    }
+
+    func testShelfAdd_alreadyNewestItemIsNoOpWithoutWriteOrChange() throws {
+        let model = ShelfModel(baseDir: tmp)
+        let f = try makeFile("newest.png")
+        XCTAssertEqual(model.add([f], owned: true), 1)
+        let shelfJSON = tmp.appendingPathComponent("shelf.json")
+        let beforeAttrs = try FileManager.default.attributesOfItem(atPath: shelfJSON.path)
+        let beforeInode = beforeAttrs[.systemFileNumber] as? NSNumber
+
+        var notifications = 0
+        let bag = model.objectWillChange.sink { notifications += 1 }
+        defer { _ = bag }
+
+        XCTAssertEqual(model.add([f], owned: true), 1)
+        XCTAssertEqual(notifications, 0, "re-adding the already-newest item must not emit objectWillChange")
+        let afterAttrs = try FileManager.default.attributesOfItem(atPath: shelfJSON.path)
+        let afterInode = afterAttrs[.systemFileNumber] as? NSNumber
+        XCTAssertEqual(afterInode, beforeInode, "re-adding the already-newest item must not rewrite shelf.json")
     }
 }

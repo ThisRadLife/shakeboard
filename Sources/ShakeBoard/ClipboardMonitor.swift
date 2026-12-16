@@ -16,6 +16,7 @@
 
 import AppKit
 import Carbon   // IsSecureEventInputEnabled
+import CryptoKit
 
 // MARK: - Pasteboard access (injectable so tests never touch NSPasteboard.general)
 
@@ -247,6 +248,11 @@ final class ClipboardMonitor {
     }
     // Apps the user added in Settings > Clipboard, skipped on top of the built-in password managers.
     var extraIgnored: () -> Set<String> = { [] }
+    // True when identical rapid repeats should still be forwarded (e.g. a PasteStack is collecting).
+    var allowDuplicateRepeats: () -> Bool = { false }
+    private var lastCapturedDigest: Data?
+    private var lastCapturedAt: Date?
+    static let duplicateStormWindow: TimeInterval = 60.0
     // Apps that were frontmost at some point since the last poll (fed by deactivation). A copy is attributed
     // to EVERY one of them for the ignore check, so copying in an ignored app and switching away before the
     // 0.5 s poll can't save it (fail closed).
@@ -295,7 +301,12 @@ final class ClipboardMonitor {
     }
 
     // Treat the current pasteboard as already seen (used after ShakeBoard writes, belt-and-braces with the marker).
-    func markSeen() { lastCount = pasteboard.changeCount; activeSinceTick = [] }
+    func markSeen() {
+        lastCount = pasteboard.changeCount
+        activeSinceTick = []
+        lastCapturedDigest = nil
+        lastCapturedAt = nil
+    }
     // True when the user copied something the poll hasn't read yet.
     var hasUnseenChange: Bool { pasteboard.changeCount != lastCount }
 
@@ -366,15 +377,43 @@ final class ClipboardMonitor {
             return
         }
         lastSkip = nil
+        let now = clock()
+        let digest = Self.snapshotDigest(snap)
+        if !allowDuplicateRepeats(),
+           lastCapturedDigest == digest,
+           let prev = lastCapturedAt,
+           abs(now.timeIntervalSince(prev)) < Self.duplicateStormWindow {
+            health.record(.neutralRead, at: now)
+            return
+        }
+        lastCapturedDigest = digest
+        lastCapturedAt = now
         let hiddenApps = aiHiddenApps()
         let hiddenFromAI = front.bundleID.map(hiddenApps.contains) == true
             || !recentlyActive.isDisjoint(with: hiddenApps)
         let captured = CapturedClipboard(snapshot: snap, sourceBundleID: front.bundleID,
-                                         sourceAppName: front.name, capturedAt: clock(),
+                                         sourceAppName: front.name, capturedAt: now,
                                          recentlyActiveBundleIDs: recentlyActive,
                                          hiddenFromAI: hiddenFromAI)
         health.record(.captured, at: captured.capturedAt)
         onCapture?(captured)
+    }
+
+    private static func snapshotDigest(_ snap: RawSnapshot) -> Data {
+        var hasher = SHA256()
+        for item in snap.items {
+            hasher.update(data: Data([0x1E]))
+            for rep in item {
+                let typeData = Data(rep.type.utf8)
+                var typeLen = UInt64(typeData.count).littleEndian
+                withUnsafeBytes(of: &typeLen) { hasher.update(bufferPointer: $0) }
+                hasher.update(data: typeData)
+                var dataLen = UInt64(rep.data.count).littleEndian
+                withUnsafeBytes(of: &dataLen) { hasher.update(bufferPointer: $0) }
+                hasher.update(data: rep.data)
+            }
+        }
+        return Data(hasher.finalize())
     }
 }
 

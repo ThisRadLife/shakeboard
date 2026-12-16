@@ -525,6 +525,12 @@ final class ClipStore: ObservableObject {
                     // Dedupe: identical content just becomes "used now" -- createdAt and source stay put.
                     // Not for an Edit / transform result: that is always its own new clip (with derivedFrom).
                     if derivedFrom == nil, let idx = self.clips.firstIndex(where: { $0.contentHash == norm.hash }) {
+                        if idx == 0,
+                           !cap.hiddenFromAI,
+                           abs(cap.capturedAt.timeIntervalSince(self.clips[0].lastUsedAt)) < 10.0 {
+                            completion(self.clips[0], false)
+                            return
+                        }
                         var c = self.clips.remove(at: idx)
                         c.lastUsedAt = cap.capturedAt
                         self.clips.insert(c, at: 0)
@@ -633,7 +639,10 @@ final class ClipStore: ObservableObject {
         io.async {
             let ok = (try? operations.writeAtomically(data, url)) != nil
             if ok { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.lastSaveFailed = !ok } }
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                let failed = !ok
+                if self.lastSaveFailed != failed { self.lastSaveFailed = failed }
+            } }
         }
     }
 
