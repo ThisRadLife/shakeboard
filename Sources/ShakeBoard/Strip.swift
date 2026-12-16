@@ -86,11 +86,12 @@ final class StripState: ObservableObject {
 
     // A new search or filter drops the picks: Send to Stack only ever sends cards you can see.
     @Published var query = "" {
-        didSet { if query != oldValue { clearPicksIfNeeded(); onQueryChanged?() } }
+        didSet { if query != oldValue { cachedSections = nil; clearPicksIfNeeded(); onQueryChanged?() } }
     }
     @Published var filter: StripFilter = .all {
         didSet {
             guard filter != oldValue else { return }
+            cachedSections = nil
             if filter != .all, board != nil { board = nil }
             clearPicksIfNeeded(); onQueryChanged?()
         }
@@ -99,6 +100,7 @@ final class StripState: ObservableObject {
     @Published var board: UUID? {
         didSet {
             guard board != oldValue else { return }
+            cachedSections = nil
             if board != nil, filter != .all { filter = .all }
             clearPicksIfNeeded(); onQueryChanged?()
         }
@@ -128,11 +130,30 @@ final class StripState: ObservableObject {
     @Published var editSaving = false                // a save is in flight: repeats are ignored
     @Published var renamingBoardID: UUID?
     @Published var boardNameDraft = ""
-    @Published private(set) var heads: [UUID: ClipHead] = [:]
+    @Published private(set) var heads: [UUID: ClipHead] = [:] {
+        didSet { cachedSections = nil }
+    }
     var hideImageClips: () -> Bool = { false }
     var onQueryChanged: (() -> Void)?
     var onCursorChanged: (() -> Void)?
 
+    // Suppresses background SwiftUI invalidations while the strip panel is ordered out.
+    // Defaults to true so unit tests that instantiate StripState directly behave identically.
+    var isVisible = true {
+        didSet {
+            guard isVisible != oldValue else { return }
+            if isVisible, needsRefresh {
+                needsRefresh = false
+                cachedSections = nil
+                reconcile()
+                objectWillChange.send()
+            }
+        }
+    }
+
+    private var cachedSections: StripSections?
+    private var cachedSectionsHideImages: Bool?
+    private var needsRefresh = false
     private var bags: [AnyCancellable] = []
     private var loading: Set<UUID> = []
     // Every reader in flight, so Clear History can cancel all of them (not just the latest).
@@ -151,28 +172,60 @@ final class StripState: ObservableObject {
                     store.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
                     pins.objectWillChange.map { _ in () }.eraseToAnyPublisher()] {
             bags.append(pub.sink { [weak self] in
-                self?.objectWillChange.send()
-                // objectWillChange fires BEFORE the change; reconcile once it has landed.
-                DispatchQueue.main.async { MainActor.assumeIsolated { self?.reconcile() } }
+                guard let self else { return }
+                self.cachedSections = nil
+                if self.isVisible {
+                    self.objectWillChange.send()
+                    // objectWillChange fires BEFORE the change; reconcile once it has landed.
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self.reconcile() } }
+                } else {
+                    self.needsRefresh = true
+                }
             })
         }
-        if let ocr { bags.append(ocr.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }) }
+        if let ocr {
+            bags.append(ocr.objectWillChange.sink { [weak self] in
+                guard let self else { return }
+                self.cachedSections = nil
+                if self.isVisible {
+                    self.objectWillChange.send()
+                } else {
+                    self.needsRefresh = true
+                }
+            })
+        }
+    }
+
+    func invalidateSections() {
+        cachedSections = nil
+        if isVisible {
+            objectWillChange.send()
+        } else {
+            needsRefresh = true
+        }
     }
 
     var sections: StripSections {
+        let hideImages = hideImageClips() && !shelf.isReadOnly
+        if let cachedSections, cachedSectionsHideImages == hideImages { return cachedSections }
+        let built: StripSections
         if let board, let selected = pins.store.board(board) {
-            return StripSections.buildBoard(clips: store.clips, ids: selected.clipIDs, query: query,
-                                            kind: { [unowned self] in self.kind(of: $0) },
-                                            text: { [unowned self] in self.heads[$0.id]?.text },
-                                            ocr: { [unowned self] in self.ocr?.searchText(for: $0) })
+            built = StripSections.buildBoard(clips: store.clips, ids: selected.clipIDs, query: query,
+                                             kind: { [unowned self] in self.kind(of: $0) },
+                                             text: { [unowned self] in self.heads[$0.id]?.text },
+                                             ocr: { [unowned self] in self.ocr?.searchText(for: $0) })
+        } else {
+            built = StripSections.build(clips: store.clips, pins: pins.ids, files: shelf.items, query: query, filter: filter,
+                                        hideImageClips: hideImages,
+                                        kind: { [unowned self] in self.kind(of: $0) },
+                                        text: { [unowned self] in self.heads[$0.id]?.text },
+                                        ocr: { [unowned self] in self.ocr?.searchText(for: $0) },
+                                        fileOCR: { [unowned self] in self.ocr?.searchText(for: $0) },
+                                        isImageFile: Self.isImageFile)
         }
-        return StripSections.build(clips: store.clips, pins: pins.ids, files: shelf.items, query: query, filter: filter,
-                                   hideImageClips: hideImageClips() && !shelf.isReadOnly,
-                                   kind: { [unowned self] in self.kind(of: $0) },
-                                   text: { [unowned self] in self.heads[$0.id]?.text },
-                                   ocr: { [unowned self] in self.ocr?.searchText(for: $0) },
-                                   fileOCR: { [unowned self] in self.ocr?.searchText(for: $0) },
-                                   isImageFile: Self.isImageFile)
+        cachedSections = built
+        cachedSectionsHideImages = hideImages
+        return built
     }
 
     func kind(of clip: Clip) -> CardKind {
@@ -352,6 +405,7 @@ final class StripState: ObservableObject {
     func forgetHeads() {
         for t in headTasks.values { t.cancel() }
         headTasks = [:]
+        cachedSections = nil
         heads = [:]; previewKinds = [:]; loading = []
         editing = nil                                    // Clear History: a draft can hold copied text too
         ClipThumbCache.removeAll()
@@ -1529,29 +1583,30 @@ struct StripView: View {
     // MARK: cards
 
     private func cards(_ s: StripSections, order: [CardID]) -> some View {
-        ScrollViewReader { proxy in
+        let numbers = Dictionary(uniqueKeysWithValues: order.prefix(9).enumerated().map { ($0.element, $0.offset + 1) })
+        return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 14) {
                     if let id = state.board, let board = state.pins.store.board(id), !s.board.isEmpty {
                         section("\(board.name) \u{00B7} \(board.clipIDs.count) \u{00B7} drag to reorder", symbol: "rectangle.3.group") {
-                            ForEach(s.board) { clip in clipCard(clip, order: order) }
+                            ForEach(s.board) { clip in clipCard(clip, numbers: numbers) }
                             boardEndDropZone(board)
                         }
                     }
                     if !s.pinned.isEmpty {
                         section(state.pins.store.defaultBoard?.name ?? "Pinned", symbol: "pin.fill") {
-                            ForEach(s.pinned) { clip in clipCard(clip, order: order) }
+                            ForEach(s.pinned) { clip in clipCard(clip, numbers: numbers) }
                         }
                     }
                     if !s.files.isEmpty {
                         section("Shelf", symbol: "tray.full", accessory: AnyView(shelfTools),
                                 clearShelf: { confirmClearShelf = true }) {
-                            ForEach(s.files) { item in fileCard(item, order: order) }
+                            ForEach(s.files) { item in fileCard(item, numbers: numbers) }
                         }
                     }
                     if !s.recent.isEmpty {
                         section("Recent", symbol: "clock") {
-                            ForEach(s.recent) { clip in clipCard(clip, order: order) }
+                            ForEach(s.recent) { clip in clipCard(clip, numbers: numbers) }
                         }
                     }
                 }
@@ -1652,12 +1707,7 @@ struct StripView: View {
         (clip.kind == .files || clip.kind == .image) && clip.itemCount > 1
     }
 
-    private func number(_ id: CardID, _ order: [CardID]) -> Int? {
-        guard let i = order.firstIndex(of: id), i < 9 else { return nil }
-        return i + 1
-    }
-
-    private func clipCard(_ clip: Clip, order: [CardID]) -> some View {
+    private func clipCard(_ clip: Clip, numbers: [CardID: Int]) -> some View {
         let id = CardID.clip(clip.id)
         let pinned = state.pins.isPinned(clip.id)
         let memberships = state.pins.store.boards(containing: clip.id)
@@ -1665,8 +1715,9 @@ struct StripView: View {
             ClipCard(clip: clip, kind: state.kind(of: clip), head: state.heads[clip.id], store: state.store,
                      dragAll: Self.isMulti(clip) ? { [state] in
                          StripExport.files(for: clip, kind: state.kind(of: clip), store: state.store) } : nil,
-                     number: number(id, order), selected: state.cursor == id || state.picks.contains(clip.id), pinned: pinned,
+                     number: numbers[id], selected: state.cursor == id || state.picks.contains(clip.id), pinned: pinned,
                      hovered: hovered)
+                .equatable()
         }
             .overlay(alignment: .topTrailing) {
                 if let b = stack.badge(for: clip.id) {
@@ -1810,14 +1861,15 @@ struct StripView: View {
             .help("Return pastes, Space previews, drag to pull out")
     }
 
-    private func fileCard(_ item: ShelfItem, order: [CardID]) -> some View {
+    private func fileCard(_ item: ShelfItem, numbers: [CardID: Int]) -> some View {
         let id = CardID.file(item.id)
         let shelf = state.shelf
         return HoverScoped(hover: state.hover, id: id) { hovered in
-            FileCard(item: item, number: number(id, order),
+            FileCard(item: item, number: numbers[id],
                      selected: state.cursor == id || shelf.selected.contains(item.id),
                      hovered: hovered, isImage: StripState.isImageFile(item),
                      onRemove: { controller.requestShelfRemoval(item) })
+                .equatable()
         }
             .id(id)
             .onTapGesture(count: 2) { if !item.missing { controller.openFile(item) } }
@@ -2516,7 +2568,7 @@ struct CardThumbnail: View {
                     .shadow(color: .black.opacity(0.15), radius: 1.5, y: 0.5)
                     .padding(.top, 8).padding(.bottom, 22).padding(.horizontal, 10)
             } else {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
+                Image(nsImage: Self.fallbackIcon(for: url)).resizable()
                     .aspectRatio(contentMode: .fit).frame(width: 52, height: 52)
                     .padding(.bottom, 12)
             }
@@ -2532,9 +2584,20 @@ struct CardThumbnail: View {
             ShelfThumbnails.load(url, edge: edge, scale: scale) { preview = $0 }
         }
     }
+
+    @MainActor private static var iconCache: [String: NSImage] = [:]
+    @MainActor private static func fallbackIcon(for url: URL) -> NSImage {
+        let ext = url.pathExtension.lowercased()
+        if let hit = iconCache[ext] { return hit }
+        let type = ext.isEmpty ? UTType.data : (UTType(filenameExtension: ext) ?? .data)
+        let img = NSWorkspace.shared.icon(for: type)
+        if iconCache.count >= 64 { iconCache.removeAll() }
+        iconCache[ext] = img
+        return img
+    }
 }
 
-struct ClipCard: View {
+struct ClipCard: View, Equatable {
     let clip: Clip
     let kind: CardKind
     let head: ClipHead?
@@ -2544,6 +2607,18 @@ struct ClipCard: View {
     let selected: Bool
     let pinned: Bool
     let hovered: Bool
+
+    nonisolated static func == (lhs: ClipCard, rhs: ClipCard) -> Bool {
+        lhs.clip == rhs.clip
+            && lhs.kind == rhs.kind
+            && lhs.head == rhs.head
+            && lhs.store === rhs.store
+            && (lhs.dragAll != nil) == (rhs.dragAll != nil)
+            && lhs.number == rhs.number
+            && lhs.selected == rhs.selected
+            && lhs.pinned == rhs.pinned
+            && lhs.hovered == rhs.hovered
+    }
     @EnvironmentObject private var themes: ThemeStore
     private var accent: Color { themes.current.isSystem ? .blue : themes.current.accent.color }
 
@@ -2692,13 +2767,57 @@ private struct ClipImage: View {
     }
 }
 
-struct FileCard: View {
+@MainActor
+final class FileSizeCache {
+    static let shared = FileSizeCache()
+    private static let maxEntries = 1024
+    private var cache: [String: String] = [:]
+    private let formatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    func cached(for url: URL) -> String? { cache[url.path] }
+
+    func format(_ byteCount: Int) -> String {
+        formatter.string(fromByteCount: Int64(byteCount))
+    }
+
+    func load(for url: URL) async -> String {
+        let key = url.path
+        if let hit = cache[key] { return hit }
+        let bytes = await Task.detached(priority: .utility) {
+            (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        }.value
+        let formatted = bytes.map { formatter.string(fromByteCount: Int64($0)) } ?? ""
+        if cache.count >= Self.maxEntries { cache.removeAll() }
+        cache[key] = formatted
+        return formatted
+    }
+
+    func invalidate(url: URL) { cache.removeValue(forKey: url.path) }
+    func invalidateAll() { cache.removeAll() }
+}
+
+struct FileCard: View, Equatable {
     let item: ShelfItem
     let number: Int?
     let selected: Bool
     let hovered: Bool
     let isImage: Bool
     let onRemove: () -> Void
+    @State private var sizeText: String?
+
+    nonisolated static func == (lhs: FileCard, rhs: FileCard) -> Bool {
+        lhs.item.id == rhs.item.id
+            && lhs.item.url == rhs.item.url
+            && lhs.item.missing == rhs.item.missing
+            && lhs.number == rhs.number
+            && lhs.selected == rhs.selected
+            && lhs.hovered == rhs.hovered
+            && lhs.isImage == rhs.isImage
+    }
 
     var body: some View {
         let name = item.url.lastPathComponent
@@ -2708,9 +2827,17 @@ struct FileCard: View {
                 .accessibilityLabel(name)
                 .accessibilityValue(item.missing ? "Missing" : "")
         } trailing: {
-            Text(item.missing ? "Missing" : Self.size(item.url))
+            Text(item.missing ? "Missing" : (sizeText ?? FileSizeCache.shared.cached(for: item.url) ?? ""))
         }
         .opacity(item.missing ? 0.6 : 1)
+        .task(id: item.url.path) {
+            guard !item.missing else { return }
+            if let hit = FileSizeCache.shared.cached(for: item.url) {
+                sizeText = hit
+                return
+            }
+            sizeText = await FileSizeCache.shared.load(for: item.url)
+        }
         .overlay(alignment: .topLeading) {
             if hovered {
                 Button(action: onRemove) {
@@ -2724,9 +2851,11 @@ struct FileCard: View {
         }
     }
 
+    @MainActor
     static func size(_ url: URL) -> String {
+        if let hit = FileSizeCache.shared.cached(for: url) { return hit }
         guard let n = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return "" }
-        return ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+        return FileSizeCache.shared.format(n)
     }
 }
 

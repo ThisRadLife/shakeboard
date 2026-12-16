@@ -6,6 +6,7 @@
 
 import XCTest
 import AppKit
+import Combine
 @testable import ShakeBoard
 
 final class FakePasteboard: PasteboardAccess {
@@ -983,5 +984,87 @@ final class ClipboardTests: XCTestCase {
         XCTAssertTrue(try store.quarantinedDirs().contains {
             FileManager.default.fileExists(atPath: $0.appendingPathComponent("clips.json/inside").path)
         })
+    }
+
+    func testMonitor_suppressesRapidIdenticalRepeatStorm() {
+        let pb = FakePasteboard()
+        let monitor = ClipboardMonitor(pasteboard: pb, secureInput: { false },
+                                       frontmost: { ("com.apple.Safari", "Safari") },
+                                       clock: { [unowned self] in self.now })
+        var captured: [CapturedClipboard] = []
+        monitor.onCapture = { captured.append($0) }
+
+        // First copy lands.
+        pb.set([[textRep("stuck-tiff")]], extra: ["dyn.com.rustdesk.owner"])
+        monitor.tick()
+        XCTAssertEqual(captured.count, 1)
+
+        // External daemon rewrites identical bytes 1 s later: suppressed.
+        now = now.addingTimeInterval(1)
+        pb.set([[textRep("stuck-tiff")]], extra: ["dyn.com.rustdesk.owner"])
+        monitor.tick()
+        XCTAssertEqual(captured.count, 1, "identical rapid repeat must be suppressed")
+
+        // Collecting stack overrides suppression so intentional duplicates still land.
+        monitor.allowDuplicateRepeats = { true }
+        now = now.addingTimeInterval(1)
+        pb.set([[textRep("stuck-tiff")]], extra: ["dyn.com.rustdesk.owner"])
+        monitor.tick()
+        XCTAssertEqual(captured.count, 2, "collecting stack must still receive duplicates")
+
+        // Different copy resets the window; copying the first payload again captures.
+        monitor.allowDuplicateRepeats = { false }
+        now = now.addingTimeInterval(1)
+        pb.set([[textRep("different")]])
+        monitor.tick()
+        XCTAssertEqual(captured.count, 3)
+
+        now = now.addingTimeInterval(1)
+        pb.set([[textRep("stuck-tiff")]], extra: ["dyn.com.rustdesk.owner"])
+        monitor.tick()
+        XCTAssertEqual(captured.count, 4, "different copy in between must reset suppression")
+
+        // ShakeBoard's own write (markSeen) also resets the window.
+        monitor.markSeen()
+        now = now.addingTimeInterval(1)
+        pb.set([[textRep("stuck-tiff")]], extra: ["dyn.com.rustdesk.owner"])
+        monitor.tick()
+        XCTAssertEqual(captured.count, 5, "markSeen must reset suppression")
+    }
+
+    func testStore_rapidTopDuplicateIsNoOpWithoutWriteOrChange() throws {
+        var writes = 0
+        let fm = FileManager.default
+        let ops = ClipStore.FileOperations(
+            contentsOfDirectory: {
+                try fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            },
+            removeItem: { try fm.removeItem(at: $0) },
+            writeAtomically: { data, url in
+                if url.lastPathComponent == "clips.json" { writes += 1 }
+                try data.write(to: url, options: .atomic)
+            })
+        let store = ClipStore(baseDir: tmp, clock: { [unowned self] in self.now }, fileOperations: ops)
+        store.load()
+        let (first, isNew) = ingest(store, cap([[textRep("storm")]]))
+        XCTAssertTrue(isNew)
+        let writesAfterFirst = writes
+
+        var notifications = 0
+        let bag = store.objectWillChange.sink { notifications += 1 }
+        defer { _ = bag }
+
+        // Same payload re-ingested 1 s later while already at index 0: no-op.
+        let (again, againNew) = ingest(store, cap([[textRep("storm")]], at: now.addingTimeInterval(1)))
+        XCTAssertFalse(againNew)
+        XCTAssertEqual(again?.id, first?.id)
+        XCTAssertEqual(notifications, 0, "rapid top duplicate must not emit objectWillChange")
+        XCTAssertEqual(writes, writesAfterFirst, "rapid top duplicate must not rewrite clips.json")
+
+        // Past the 10 s window, it still bumps lastUsedAt and saves.
+        let later = now.addingTimeInterval(15)
+        let (bumped, _) = ingest(store, cap([[textRep("storm")]], at: later))
+        XCTAssertEqual(bumped?.lastUsedAt, later)
+        XCTAssertGreaterThan(writes, writesAfterFirst)
     }
 }

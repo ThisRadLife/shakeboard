@@ -46,8 +46,8 @@ let project = Project(
     settings: .settings(base: [
         "SWIFT_VERSION": "5.0",
         "MACOSX_DEPLOYMENT_TARGET": "14.0",
-        "MARKETING_VERSION": "0.9.0",
-        "CURRENT_PROJECT_VERSION": "1",
+        "MARKETING_VERSION": "0.9.1",
+        "CURRENT_PROJECT_VERSION": "2",
         // Developer ID signing for a notarizable release (was ad-hoc "-"). Both the app and the
         // sandboxed Share Extension sign with this identity + hardened runtime, which notarization
         // requires and which finally makes the extension's Photos share sandbox-token honored.
