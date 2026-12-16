@@ -69,11 +69,14 @@ jobs:
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          # Developer ID Certification Authority, expires 2027-02-01.
+          DEVELOPER_ID_CA_SHA256: 7afc9d01a62f03a2de9637936d4afe68090d2de18d03f29c88cfb0b1ba63587f
         run: |
           set -euo pipefail
           KEYCHAIN_PATH="$RUNNER_TEMP/shakeboard-release.keychain-db"
           KEYCHAIN_PASSWORD_FILE="$RUNNER_TEMP/shakeboard-keychain-password"
           P12_PATH="$RUNNER_TEMP/shakeboard-developer-id.p12"
+          DEVELOPER_ID_CA_PATH="$RUNNER_TEMP/DeveloperIDCA.cer"
           ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
           LOGIN_KEYCHAIN="$(security default-keychain -d user | tr -d '"')"
 
@@ -90,12 +93,23 @@ jobs:
             -P "$DEVELOPER_ID_P12_PASSWORD" \
             -T /usr/bin/codesign \
             -T /usr/bin/security
+          curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDCA.cer" \
+            -o "$DEVELOPER_ID_CA_PATH"
+          echo "${DEVELOPER_ID_CA_SHA256}  ${DEVELOPER_ID_CA_PATH}" | shasum -a 256 -c -
+          security import "$DEVELOPER_ID_CA_PATH" -k "$KEYCHAIN_PATH"
           security set-key-partition-list \
             -S apple-tool:,apple:,codesign: \
             -s \
             -k "$(<"$KEYCHAIN_PASSWORD_FILE")" \
             "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" "$LOGIN_KEYCHAIN"
+          CODESIGN_IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          printf '%s\n' "$CODESIGN_IDENTITIES"
+          if ! grep -F "Developer ID Application" <<< "$CODESIGN_IDENTITIES" \
+            | grep -Fq "(DQ9FW5YXUQ)"; then
+            echo "No valid Developer ID Application identity found for team DQ9FW5YXUQ" >&2
+            exit 1
+          fi
 
       - name: Build release app
         run: |
